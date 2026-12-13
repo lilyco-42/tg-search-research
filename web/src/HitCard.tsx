@@ -48,18 +48,112 @@ function Thumb({ hit }: { hit: Hit }) {
   }
   return (
     <div
-      className="flex h-16 w-16 shrink-0 flex-col items-center justify-center gap-0.5 rounded-xl border border-[var(--line)] bg-[var(--panel-2)]"
+      className="flex h-16 w-16 shrink-0 flex-col items-center justify-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--panel-2)]"
       style={{ color: catColor(hit.category) }}
     >
-      <span className="text-[10px] font-bold">
+      <CatIcon category={hit.category} mimeClass={hit.mime_class} />
+      <span className="text-[8.5px] font-semibold tracking-wide opacity-80">
         {(MIME_LABEL[hit.mime_class] || "FILE").slice(0, 4)}
       </span>
-      {hit.size_h ? (
-        <span className="font-mono text-[8.5px] text-[var(--ink-faint)]">
-          {hit.size_h.replace(/ /g, "")}
-        </span>
-      ) : null}
     </div>
+  );
+}
+
+/**
+ * 分类图标。没有缩略图时，一个能看出「这是什么」的图标
+ * 比重复一遍体积有用得多——体积在卡片底部已经显示了。
+ * 只用手写 path，不引第三方图标库（体积换不来这点收益）。
+ */
+function CatIcon({ category, mimeClass }: { category: string; mimeClass: string }) {
+  const c = category.startsWith("game")
+    ? "game"
+    : category.startsWith("video")
+      ? "video"
+      : category.startsWith("image")
+        ? "image"
+        : category === "music"
+          ? "music"
+          : category === "ebook"
+            ? "ebook"
+            : mimeClass === "apk" || mimeClass === "binary"
+              ? "apk"
+              : category === "archive"
+                ? "archive"
+                : category === "chat"
+                  ? "chat"
+                  : "file";
+
+  const paths: Record<string, React.ReactNode> = {
+    game: (
+      <>
+        <rect x="2" y="7" width="20" height="11" rx="4" />
+        <path d="M7 11v4M5 13h4M15.5 12.5h.01M18 15h.01" strokeLinecap="round" />
+      </>
+    ),
+    video: (
+      <>
+        <rect x="2" y="5" width="14" height="14" rx="2.5" />
+        <path d="M16 10l5-3v10l-5-3z" strokeLinejoin="round" />
+      </>
+    ),
+    image: (
+      <>
+        <rect x="2.5" y="4.5" width="19" height="15" rx="2.5" />
+        <circle cx="8" cy="10" r="1.6" />
+        <path d="M3 17l5-5 4 4 3-3 6 6" strokeLinejoin="round" />
+      </>
+    ),
+    music: (
+      <>
+        <path d="M9 18V6l10-2v12" strokeLinecap="round" />
+        <circle cx="6.5" cy="18" r="2.5" />
+        <circle cx="16.5" cy="16" r="2.5" />
+      </>
+    ),
+    ebook: (
+      <>
+        <path d="M4 5.5A2.5 2.5 0 016.5 3H20v16H6.5A2.5 2.5 0 004 21.5z" />
+        <path d="M20 19v2H6.5A2.5 2.5 0 014 18.5" />
+      </>
+    ),
+    apk: (
+      <>
+        <rect x="3" y="3" width="18" height="18" rx="4" />
+        <path d="M12 8v7M9 12.5l3 3 3-3" strokeLinecap="round" strokeLinejoin="round" />
+      </>
+    ),
+    archive: (
+      <>
+        <path d="M3 7l9-4 9 4v10l-9 4-9-4z" strokeLinejoin="round" />
+        <path d="M12 3v18M3 7l9 4 9-4" />
+      </>
+    ),
+    chat: (
+      <>
+        <path d="M21 12a8 8 0 01-8 8H7l-4 3v-6a8 8 0 018-9h2a8 8 0 018 4z" strokeLinejoin="round" />
+      </>
+    ),
+    file: (
+      <>
+        <path d="M14 3v5h5" strokeLinejoin="round" />
+        <path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z" strokeLinejoin="round" />
+      </>
+    ),
+  };
+
+  return (
+    <svg
+      width="20"
+      height="20"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      opacity="0.9"
+      aria-hidden="true"
+    >
+      {paths[c] ?? paths.file}
+    </svg>
   );
 }
 

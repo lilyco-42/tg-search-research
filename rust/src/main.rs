@@ -605,10 +605,17 @@ fn search_body(
                 format!("https://t.me/{}/{}", ch.username, mid)
             },
             link_app: format!("tg://privatepost?channel={}&post={}", digits, mid),
-            thumb: if m.mime_class == "image" || m.mime_class == "video" {
-                Some(format!("/img/{}/{}", ch.cid, mid))
-            } else {
-                None
+            // 只有缩略图**真的存在**才给 URL。
+            // 否则前端每张卡片都会先发一个必然 404 的请求，再走 onError 兜底
+            // ——20 条结果就是 20 个多余请求，手机上体感明显。
+            thumb: {
+                let want = m.mime_class == "image" || m.mime_class == "video";
+                let p = engine.cache_dir().join(format!("{}_{}.jpg", ch.cid, mid));
+                if want && p.is_file() {
+                    Some(format!("/img/{}/{}", ch.cid, mid))
+                } else {
+                    None
+                }
             },
         });
     }
