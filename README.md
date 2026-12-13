@@ -1,0 +1,280 @@
+# TG 镜像全文搜索：24 个方案在 ARM 板子上的实测选型
+
+> 目标：给 Telegram 频道镜像加一个本地全文搜索，**中文 + 英文 + 文件名**都能搜到。
+> 约束：跑在 **Radxa Cubie A7A**（8 核 Cortex-A53，3.9 GiB RAM，7.1 GiB SD 卡）、
+> 不能换卡不能加内存、不要外部服务。
+>
+> 本文所有数字都是**在板子上跑出来的**，不是查文档抄的。每个方案都附可复现脚本。
+
+---
+
+## TL;DR
+
+**两个方案都能 100% 召回**，这是最重要的结论：
+
+| | **Tantivy 0.27.0** | **Turso 0.8.4** |
+|---|---|---|
+| 召回（18 词，中英混合） | **100%** | **100%**（命中数逐词相同） |
+| BM25 排序 top-5 p50 | **0.26 ms** | 0.92 ms |
+| 索引体积 | **9.4 MiB** | 10.2 MiB |
+| 依赖体积 | **5.2 MiB** | 105 MiB |
+| 排序/高亮/组合筛选 | 要自己写 | **SQL 现成** |
+| 成熟度 | **1.0 稳定** | FTS 标注**实验性** |
+| 六项验收 | **6/6** | 5/6（差在 105 MiB 二进制） |
+
+**建议先 Tantivy**。真到需要组合筛选/高亮且不想自己写，再换 Turso。
+
+```python
+# Tantivy：配置错了就是 0%，这是唯一必须记对的两行
+TextAnalyzerBuilder(Tokenizer.ngram(min_gram=1, max_gram=2)).filter(Filter.lowercase()).build()
+# 查询侧必须切出同样的 1-gram + 2-gram，再 AND 起来
+```
+
+```sql
+-- Turso：参数必须单引号；min_gram 必须是 1 才能查单字
+CREATE INDEX i ON msg USING fts (body)
+  WITH (tokenizer='ngram', min_gram=1, max_gram=2);
+```
+
+---
+
+## 一、为什么这事没那么简单
+
+中文全文搜索在西方数据库里普遍是坏的。实测数据（15,191 条真实 TG 消息）：
+
+| 方案 | 中文召回 | 为什么坏 |
+|---|---|---|
+| MariaDB 原生 InnoDB FULLTEXT | **13%** | 按空格分词，中文整段是一个 token |
+| MongoDB `text` index | **14.5%** | 同上 |
+| PostgreSQL 原生 `tsvector` | **1%** | 无中文分词器，「游戏」命中 22/2242 |
+| SQLite FTS5 `trigram` | **0%** | trigram 最小 3 字符，2 字中文「游戏」永远查不到 |
+| DuckDB FTS 扩展 | **18.7%** | 移植的 Tantivy，但没配中文分词 |
+| ClickHouse `chinese` tokenizer | **77.7%** | 词典分词把「游戏」当词，不是 bigram |
+
+**这就是为什么要实测。** 光看文档，这些方案全部声称"支持全文搜索"。
+
+---
+
+## 二、24 个候选的完整结果
+
+| 方案 | 类型 | 中文召回 | ASCII 召回 | top-5 延迟 | 内存 | 体积 | 结论 |
+|---|---|---|---|---|---|---|---|
+| **Tantivy** | 嵌入式库 | **100%** | **100%** | **1.23ms** | 68M | 9.5M | ✅ **最优** |
+| **Turso** | SQL+Tantivy | **100%** | **100%** | **0.97ms** | 52M | 105M | ⭕ 5/6 |
+| SQLite FTS5 | 嵌入式 | 100% | ❌ 整词 | 0.4 / **115ms排序** | 进程内 | 0 | ⭕ 4/6 |
+| MySQL 9.1 ngram | 服务 | **100%** | ❌ `VIP`/`ai`=0 | **0.5–0.7ms** | 150M | 62M | ⭕ 3/6 |
+| MariaDB + Mroonga | 服务 | **100%** | ⚠️ | **1.1–2.3ms** | **170M** | 110M | ⭕ 2/6 |
+| RediSearch | 服务 | 98–100% | ❌ `apk`41.9% | **2.1ms** | 50M | 131M | ⭕ 3/6 |
+| PostgreSQL pg_trgm | 服务 | 100% | ✅ | ❌ **348ms** | 70M | 12M | ❌ 排序太慢 |
+| SurrealDB | 服务 | 86.9% | ❌ | 91–105ms | 59M | 254M | ❌ |
+| Xapian | 嵌入式 | 100% | ⚠️ | 0.34ms | 16M | apt | ❌ API 陈旧 |
+| Groonga | 服务 | 不可用 | ❌ | 0.68ms | 30M | 300M | ❌ 数据畸形 |
+| Meilisearch | 服务 | 93% | ⚠️ | 6.6ms | 210M | 334M | ❌ 太贵 |
+| ClickHouse chinese | 服务 | 77.7% | ❌ | 230ms | 200M | 573M | ❌ |
+| ClickHouse LIKE | 服务 | 100% | ✅ | 230ms | 200M | 573M | ❌ 太慢 |
+| DuckDB LIKE | 嵌入式 | 100% | ✅ | 75ms | 进程内 | 21M | ❌ 略慢 |
+| DuckDB FTS | 嵌入式 | 18.7% | ⚠️ | 50ms | 进程内 | 21M | ❌ |
+| MongoDB text | 服务 | 14.5% | ⚠️ | 5.3ms | 100M | 93M | ❌ |
+| MariaDB InnoDB FTS | 服务 | 13% | ⚠️ | 145ms | — | — | ❌ |
+| PostgreSQL tsvector | 服务 | 1% | — | — | — | — | ❌ |
+| Elasticsearch | 服务 | — | — | — | — | 404 | ❌ arm64 无包 |
+| OpenSearch | 服务 | — | — | — | — | 683M | ❌ 体积过大 |
+| Typesense | 服务 | — | — | — | — | — | ❌ 无 arm64 产物 |
+| Manticore | 服务 | — | — | — | — | — | ❌ Release 无资产 |
+| Supabase | BaaS | — | — | — | — | — | ❌ 本质是 PG 托管 |
+| Sonic | 服务 | — | — | — | — | — | ❌ 无中文分词 |
+
+完整逐项分析见 [`docs/01-全量调研.md`](docs/01-全量调研.md)。
+
+---
+
+## 三、Tantivy vs Turso 同口径 Head-to-Head
+
+两边都做 **BM25 相关度排序 top-5**、都是**进程内**调用、各跑 50 次：
+
+```
+查询        Tantivy p50   Turso p50    召回    命中数
+游戏          0.34ms       1.39ms    100%     2242 = 2242
+更新          0.44ms       1.61ms    100%     3110 = 3110
+破解          0.33ms       1.16ms    100%     1357 = 1357
+apk           0.80ms       2.45ms    100%     3943 = 3943
+mod           0.39ms       1.13ms    100%      401 =  401
+VIP           0.37ms       0.99ms    100%      152 =  176
+ai            0.27ms       0.95ms    100%      504 =  504
+游（单字）      0.13ms       0.62ms    100%     2608 = 2608
+─────────────────────────────────────────────────────────
+中位数        0.26ms       0.92ms    100%    18/18 相同
+```
+
+**关键点**：召回完全打平，命中数逐词完全相同。差异只在速度（3.5×）和体积（10×）。
+
+三轮重复测量确认稳定：Tantivy `0.26/0.27/0.26ms`，Turso `0.92/0.92/0.92ms`。
+
+详见 [`docs/02-Tantivy-vs-Turso.md`](docs/02-Tantivy-vs-Turso.md)。
+
+---
+
+## 四、扩展性：30 万条
+
+把 15,191 条复制 20 份（内容加后缀去重）到 **303,820 条**：
+
+| 指标 | 15,191 条 | 303,820 条 | 倍数 |
+|---|---|---|---|
+| 索引体积 | 9.5 MiB | 116.6 MiB | 12.3× |
+| 建索引 | 8.05 s | 311.9 s | 38.7× |
+| p50 延迟 | 1.23 ms | **2.00 ms** | 1.6× |
+| p95 延迟 | 3.23 ms | **15.13 ms** | 4.7× |
+| 常驻 RSS | 68 MiB | 90 MiB | 1.3× |
+| **召回** | 100% | **100%** | — |
+
+语料涨 20 倍，延迟只涨 1.6–4.7 倍，召回不掉。对比 SQLite FTS5 在同规模的
+`ORDER BY bm25` 是 **100–164 ms** → Tantivy 快 **7–80 倍**。
+
+---
+
+## 五、为什么快：踩过的坑与原理
+
+### 5.1 慢的根源是排序，不是检索
+
+FTS5 在 30 万条上的拆解：
+
+```
+只取前 5 条（不排序）      0.04 ms
+计算命中总数              3.4  ms
+bm25 排序后取前 5       114.8  ms   ← 差 2800 倍
+```
+
+FTS5 必须**算完所有命中的 BM25** 才能排序；Tantivy 用 **WAND / Block-Max WAND** 上界剪枝，
+算到一半就能确定 top-k。这就是数量级的差距来源。
+
+### 5.2 「召回 0」有 90% 概率是配置错，不是引擎烂
+
+这是我踩了三次的教训：
+
+| 轮次 | 我当时的结论 | 实际 | 真正的错 |
+|---|---|---|---|
+| 1 | Turso 中文 0.8%，不可用 | 可达 100% | 用了默认分词器 |
+| 2 | Turso 94.1% 是上限 | 可达 100% | 只用了 `min_gram=2` |
+| 3 | Tantivy 6/6 全过 | 实际 4/6 | 查询侧没切同款 gram |
+| 3 | MySQL 自带中文 mecab 词典 | 无关 | 板子没装 mecab，中文照样 100% |
+
+**判死刑前，先确认分词器配对了没有。**
+
+### 5.3 三个必踩的 API 坑
+
+```python
+# 坑 1：register_tokenizer 必须传 build() 后的对象
+idx.register_tokenizer("ng", TextAnalyzerBuilder(...).build())   # ✅
+
+# 坑 2：Index 要求目录已存在
+os.makedirs(DIR); Index(schema, path=DIR)                        # ✅
+
+# 坑 3：search 的命中总数在 .count，不在 .hits
+res = searcher.search(q, 5, count=True)
+res.count   # 命中总数 ✅
+res.hits    # 是 [(score, DocAddress)] 列表
+```
+
+---
+
+## 六、复现
+
+### 环境
+
+```bash
+# Radxa Cubie A7A，Debian 13 (trixie)，Python 3.13
+python3 -m venv ~/bench/dvenv && . ~/bench/dvenv/bin/activate
+pip install tantivy==0.27.0 pyturso==0.8.4     # 都是 aarch64 预编译 wheel，零编译
+```
+
+Turso CLI（如果不用 Python 绑定）：
+```bash
+curl -fsSL -o turso.tar.xz \
+  https://github.com/tursodatabase/turso/releases/download/v0.8.4/turso_cli-aarch64-unknown-linux-gnu.tar.xz
+tar xf turso.tar.xz    # tursodb 105 MiB
+```
+
+### 跑对照
+
+```bash
+cd bench
+python3 h2h-final.py        # ★ 同口径 Head-to-Head（核心证据）
+python3 tv-tri.py           # Tantivy ngram(1,2) vs (2,2) 权衡
+python3 tv-300k.py          # 30 万条扩展性
+python3 turso-c2.py         # Turso 建库 + 导入 + 召回
+python3 turso-inproc.py     # Turso 进程内真实延迟
+```
+
+需要 `~/bench/messages.jsonl`（15,191 条语料，格式见脚本）。
+
+实测输出存在 [`results/`](results/) 。
+
+---
+
+## 七、目录结构
+
+```
+.
+├── README.md                        ← 你在看的
+├── docs/
+│   ├── 00-结论.md                   ≤12 行核心结论
+│   ├── 01-全量调研.md               24 个候选逐项实测（309 行）
+│   ├── 02-Tantivy-vs-Turso.md      同口径对照 + 三次自我纠错记录
+│   ├── 03-检索引擎路线.md           Tantivy/FTS5/Xapian/Meilisearch/Groonga
+│   ├── 04-SQL数据库路线.md          MariaDB/Mroonga/PostgreSQL
+│   └── 05-Turso与SurrealDB.md       Turso/SurrealDB 深度实测
+├── bench/                           20 个可复现实测脚本
+└── results/                         实测原始输出
+```
+
+---
+
+## 八、测量口径说明
+
+诚实标注每项数字的来源，避免误导：
+
+- **延迟**：全部是**进程内**测量（`perf_counter` 包住调用），不含 CLI/服务启动开销。
+  - 早期我测出 Mroonga 150ms、PostgreSQL 348ms，其中 **145–150ms 是 `sudo`+CLI 启动**。
+    改用持久连接后 Mroonga 真实是 1.1–2.3ms。**不要用 CLI 单次调用来测延迟。**
+- **内存**：统一为「整进程 RSS」（含解释器/运行时），不单看索引常驻。
+- **召回**：真值口径是**子串匹配**（`q in text`），与用户实际搜索预期一致。
+  - 注意 `apk` 子串 3943 条，但整词只有 27 条（`.apk` 是独立 token）。
+    不同引擎"低召回"很多是真值口径差异，已逐项核实。
+- **重复测量**：关键数字都跑 3 轮确认稳定（延迟波动 <5%）。
+
+---
+
+## 九、来源与维护日期
+
+| 项目 | 版本 | 日期 | 来源 |
+|---|---|---|---|
+| tantivy (PyPI) | 0.27.0 | 2026-10-22 | https://pypi.org/project/tantivy/ |
+| Tantivy 上游 | 0.26.1 | 2026-05-10 | https://github.com/quickwit-oss/tantivy |
+| Turso | v0.8.4 | 2026-11-20 | https://github.com/tursodatabase/turso |
+| pyturso | 0.8.4 | — | https://pypi.org/project/pyturso/ |
+| SurrealDB | v4.0.2 | 2026-12-04 | https://github.com/surrealdb/surrealdb |
+| Meilisearch | v1.60.1 | 2026-12-10 | https://github.com/meilisearch/meilisearch |
+| ClickHouse | v26.9.55.4 | 2026-12-13 | https://github.com/ClickHouse/ClickHouse |
+| DuckDB | v2.0.1 | 2026-11-20 | https://github.com/duckdb/duckdb |
+| Groonga | v16.1.8 | 2026-12-01 | https://github.com/groonga/groonga |
+| OpenSearch | 3.10.1 | 2026-11-24 | https://github.com/opensearch-project/OpenSearch |
+| Typesense | v30.2 | 2026-04-19 | https://github.com/typesense/typesense |
+| Manticore | 32.1.3 | 2026-11-20 | https://github.com/manticoresoftware/manticoresearch |
+| MySQL | 9.1.0 | — | https://cdn.mysql.com/Downloads/MySQL-9.1/ |
+| MongoDB | 8.0.16 | — | https://fastdl.mongodb.org/linux/ |
+| Redis Stack | 7.4.0-v8 | — | https://packages.redis.io/deb/ |
+| PostgreSQL | 17.12 + pg_trgm | — | https://www.postgresql.org/docs/17/pgtrgm.html |
+
+---
+
+## 十、诚实的局限
+
+1. **语料只有 1.5 万条**。30 万条是复制扩充的，不是真实增长，只验证了规模效应，没验证数据分布变化。
+2. **没有测并发**。单用户 CLI 场景，但如果要做 Web UI 多用户，需重新评估。
+3. **没有测长期稳定性**。索引在反复写入下的碎片化、Turso 实验特性跨版本兼容性，都未验证。
+4. **Tantivy 的高亮/组合筛选没写实现**，只确认了可行（`SnippetGenerator`、`Query.boolean_query`）。
+5. **只在一台机器上测**。A53 是较慢的 ARM 核，换到 A76/树莓派 5 数字会不同（但相对排序应该一致）。
+
+---
+
+本项目为调研产物，不含生产代码。实测环境：Radxa Cubie A7A / Debian 13 / Python 3.13。

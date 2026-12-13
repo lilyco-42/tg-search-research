@@ -1,0 +1,32 @@
+=== 索引 ===
+  Tantivy: 9.4 MiB
+  Turso  : 10.2 MiB
+
+=== 预热 ===
+
+=== BM25 排序 top-5 同口径对照（50 次/词）===
+  查询             TV p50     TV p95  Turso p50  Turso p95       召回
+  游戏             1.21ms     1.26ms     3.32ms     3.42ms  GS=? TV=2242 TU=2242   100.0%
+  更新             1.53ms     1.60ms     3.86ms     3.92ms  GS=? TV=3110 TU=3110   100.0%
+  破解             1.16ms     1.21ms     2.80ms     2.90ms  GS=? TV=1357 TU=1357   100.0%
+  芒果             0.48ms     0.52ms     1.43ms     1.51ms  GS=? TV=11 TU=11   100.0%
+  简介             0.49ms     0.52ms     1.66ms     1.73ms  GS=? TV=359 TU=359   100.0%
+  刀剑神域           0.63ms     0.67ms     1.47ms     1.55ms  GS=? TV=1 TU=1   100.0%
+  安卓             0.81ms     0.83ms     2.23ms     2.41ms  GS=? TV=422 TU=422   100.0%
+  会员             0.47ms     0.77ms     1.49ms     1.58ms  GS=? TV=7 TU=7   100.0%
+  视频             0.54ms     0.57ms     1.83ms     1.90ms  GS=? TV=86 TU=86   100.0%
+  小说             0.44ms     0.47ms     1.49ms     1.63ms  GS=? TV=23 TU=23   100.0%
+  下载             1.04ms     1.15ms     3.12ms     3.53ms  GS=? TV=1868 TU=1868   100.0%
+  免费             0.91ms     0.96ms     2.39ms     2.64ms  GS=? TV=598 TU=598   100.0%
+  apk            2.83ms     2.86ms     6.08ms     6.23ms  GS=? TV=3943 TU=3943   100.0%
+  mod            1.42ms     1.46ms     2.75ms     2.85ms  GS=? TV=401 TU=401   100.0%
+  VIP            1.33ms     1.38ms     2.49ms     2.59ms  GS=? TV=152 TU=176   100.0%
+  ai             0.98ms     1.03ms     2.26ms     2.37ms  GS=? TV=504 TU=504   100.0%
+  游              0.50ms     0.52ms     1.35ms     1.59ms  GS=? TV=2608 TU=2608   100.0%
+  破解版            1.11ms     1.16ms     2.52ms     2.63ms  GS=? TV=124 TU=124   100.0%
+
+=== 汇总 ===
+  Tantivy p50 中位数 0.95ms   p95 中位数 1.33ms
+  Turso   p50 中位数 2.32ms   p95 中位数 3.25ms
+  → 同口径下 Turso 慢 2.4 倍（排序开销）
+  进程 RSS（两个库都加载）86.9 MiB
