@@ -1,0 +1,164 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+ * lilyco-ui 动效 token（取自 @lyco-team/lilyco-ui/styles.css）
+ * 保留原始 easing 曲线，保证动效手感和框架一致
+ * ========================================================================== */
+:root {
+  --lilyco-ease-whip: cubic-bezier(0.99, 0.01, 0, 1.01);
+  --lilyco-ease-gravity: cubic-bezier(0.48, 0.09, 0.77, 0.26);
+  --lilyco-ease-snap: cubic-bezier(0.96, 0.01, 0.01, 1);
+  --lilyco-ease-expo: cubic-bezier(0.76, 0.02, 0.15, 1);
+  --lilyco-ease-overshoot: cubic-bezier(0.18, 0.51, 0, 1.01);
+  --lilyco-ease-swift: cubic-bezier(0.79, 0.01, 0.25, 1);
+  --lilyco-ease-decel: cubic-bezier(0.2, 0.85, 0.07, 0.97);
+  --lilyco-ease-pop: cubic-bezier(0.3, 0.88, 0.12, 1.01);
+  --lilyco-ease-ripple: cubic-bezier(0.77, 0, 0.17, 1.02);
+
+  --bg: #08080c;
+  --panel: #12121a;
+  --panel-2: #191924;
+  --line: #26263a;
+  --ink: #eaeaf4;
+  --ink-dim: #9a9ab4;
+  --ink-faint: #62627d;
+  --accent: #8b7bff;
+  --accent-2: #4fd1c5;
+}
+
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  overscroll-behavior-y: none;
+}
+
+body {
+  min-height: 100dvh;
+}
+
+/* ==========================================================================
+ * 动效原语（lilyco-ui：fade / scale / search-tilt / pop）
+ * ========================================================================== */
+@keyframes ly-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes ly-scale-in {
+  from { transform: scale(0.92); opacity: 0; }
+  to { transform: scale(1); opacity: 1; }
+}
+
+@keyframes ly-rise {
+  from { transform: translateY(14px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+@keyframes ly-pop-in {
+  0% { transform: scale(0); opacity: 0; }
+  70% { transform: scale(1.08); }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+/* 输入框聚焦时轻微「抬起来」，呼应 prologue 里 search bar 的回正 */
+@keyframes ly-search-tilt {
+  0% { transform: rotate(-7deg) scale(0.96); opacity: 0; }
+  60% { transform: rotate(1.5deg) scale(1.01); }
+  100% { transform: rotate(0) scale(1); opacity: 1; }
+}
+
+/* 结果卡片依次入场：长列表也不会同时砸下来 */
+.ly-card-enter {
+  animation: ly-rise 0.42s var(--lilyco-ease-decel) both;
+}
+
+/* 骨架屏扫光 */
+@keyframes ly-shimmer {
+  0% { background-position: -320px 0; }
+  100% { background-position: 320px 0; }
+}
+
+.ly-skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--panel) 0%,
+    var(--panel-2) 40%,
+    var(--panel) 80%
+  );
+  background-size: 640px 100%;
+  animation: ly-shimmer 1.35s linear infinite;
+}
+
+/* 搜索中的三点跳动 */
+@keyframes ly-dot {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.35; }
+  30% { transform: translateY(-5px); opacity: 1; }
+}
+
+.ly-dot {
+  animation: ly-dot 1.05s var(--lilyco-ease-swift) infinite;
+}
+
+.ly-dot:nth-child(2) { animation-delay: 0.14s; }
+.ly-dot:nth-child(3) { animation-delay: 0.28s; }
+
+/* 顶部进度条：不确定态滑动 */
+@keyframes ly-bar {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(400%); }
+}
+
+.ly-bar {
+  animation: ly-bar 0.9s var(--lilyco-ease-swift) infinite;
+}
+
+/* 卡片金属光泽（lilyco-ui 的 card-sheen 简化版） */
+@keyframes ly-sheen {
+  0% { transform: translateX(-140%) skewX(-24deg); }
+  55%, 100% { transform: translateX(240%) skewX(-24deg); }
+}
+
+.ly-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    transparent 30%,
+    rgba(255, 255, 255, 0.07) 50%,
+    transparent 70%
+  );
+  animation: ly-sheen 5.2s ease-in-out infinite;
+  pointer-events: none;
+}
+
+/* 关键词命中高亮 */
+mark {
+  background: linear-gradient(180deg, transparent 52%, rgba(139, 123, 255, 0.38) 52%);
+  color: #fff;
+  padding: 0 1px;
+  border-radius: 2px;
+}
+
+/* 隐藏滚动条但保留滚动 */
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

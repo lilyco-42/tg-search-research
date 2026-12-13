@@ -1,8 +1,16 @@
+# Rust 构建产物
+rust/target/
+# 前端依赖与构建缓存
+web/node_modules/
+web/.vite/
+# Python
 __pycache__/
 *.pyc
+.venv/
+# 运行期数据与索引（体积大，且含真实频道内容，不入库）
 *.db
 *.db-wal
 *.db-shm
-messages.jsonl
+index/
+thumbs/
 *.log
-venv/
