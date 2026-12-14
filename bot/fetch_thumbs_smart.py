@@ -32,13 +32,26 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+# 覆盖面按「前端分类条 + 常见搜索词」铺，不是随便列几个词。
+# 每加一个词，就等于多覆盖一批会排到首页的卡片。
 QUERIES = [
     "游戏", "破解", "软件", "视频", "写真", "漫画", "小说", "音乐",
     "露出", "吃瓜", "汉化", "apk", "cosplay", "里番", "无码", "slg",
     "rpg", "asmr", "壁纸", "福利",
+    # 第一轮没覆盖到的高频词（按分类条补）
+    "成人", "单机", "番剧", "本子", "节点", "网红", "套图", "自拍",
+    "网盘", "绝区零", "原神", "崩坏", "安卓", "mod", "dlc", "合集",
 ]
 
 OUT = Path(os.environ.get("TGSEARCH_THUMBS", "~/tgdata/thumbs")).expanduser()
+
+# 「这条消息 Telegram 端就没有缩略图」的标记目录。
+#
+# 为什么要单独记：部分频道（如「二次元动漫的福音」）上传的视频 document.thumbs
+# 为空，download_media(thumb=-1) 直接返回 0 字节。这不是网络失败，重试一万次
+# 也是 0 字节；而原文件动辄 200-900 MB，绝不能为了出图去下整片。
+# 记成标记后：1) 不再重复尝试 2) 前端直接走分类图标兜底。
+NOTHUMB = OUT.parent / "nothumb"
 
 
 def cred(name: str) -> str:
@@ -102,7 +115,8 @@ async def run(port: int, per_query: int, dry: bool, delay: float,
     print("=== 从搜索结果收集目标 ===")
     targets = collect_targets(port, per_query)
     todo = [(c, m) for c, m in targets
-            if not (OUT / f"{c}_{m}.jpg").is_file()]
+            if not (OUT / f"{c}_{m}.jpg").is_file()
+            and not (NOTHUMB / f"{c}_{m}").is_file()]
     print(f"\n目标 {len(targets)} 条，缺缩略图 {len(todo)} 条")
     if limit:
         todo = todo[:limit]
@@ -125,7 +139,7 @@ async def run(port: int, per_query: int, dry: bool, delay: float,
     OUT.mkdir(parents=True, exist_ok=True)
     client = TelegramClient(str(sess_copy), int(api_id), api_hash)
     await client.connect()
-    ok = fail = 0
+    ok = fail = skip = 0
     t0 = time.time()
     try:
         if not await client.is_user_authorized():
@@ -156,14 +170,21 @@ async def run(port: int, per_query: int, dry: bool, delay: float,
                     continue
                 for mid, msg in zip(chunk, msgs):
                     if not msg or not msg.media:
-                        fail += 1
+                        # 无媒体：同样不会变成有图，直接标记
+                        NOTHUMB.mkdir(parents=True, exist_ok=True)
+                        (NOTHUMB / f"{cid}_{mid}").touch()
+                        skip += 1
                         continue
                     try:
                         buf = io.BytesIO()
                         got = await client.download_media(msg, file=buf, thumb=-1)
                         raw = got.getvalue() if hasattr(got, "getvalue") else buf.getvalue()
                         if not raw:
-                            fail += 1
+                            # 0 字节 = 该文档没有内嵌缩略图，不是错误。
+                            # 绝不下原文件补：单个视频可达 900 MB。
+                            NOTHUMB.mkdir(parents=True, exist_ok=True)
+                            (NOTHUMB / f"{cid}_{mid}").touch()
+                            skip += 1
                             continue
                         (OUT / f"{cid}_{mid}.jpg").write_bytes(shrink(raw))
                         ok += 1
@@ -171,15 +192,16 @@ async def run(port: int, per_query: int, dry: bool, delay: float,
                         fail += 1
                     if delay:
                         await asyncio.sleep(delay)
-                print(f"  {cid}: {ok} 成功 / {fail} 失败  ({time.time()-t0:.0f}s)",
+                print(f"  {cid}: {ok} 成功 / {skip} 无预览图 / {fail} 失败"
+                      f"  ({time.time()-t0:.0f}s)",
                       flush=True)
     finally:
         await client.disconnect()
         shutil.rmtree(tmpdir, ignore_errors=True)
 
     size = sum(f.stat().st_size for f in OUT.glob("*.jpg"))
-    print(f"\n完成：{ok} 张成功，{fail} 失败，共 {size/1048576:.1f} MiB，"
-          f"{time.time()-t0:.0f}s")
+    print(f"\n完成：{ok} 张成功，{skip} 条无预览图（已标记跳过），{fail} 失败，"
+          f"共 {size/1048576:.1f} MiB，{time.time()-t0:.0f}s")
     return 0
 
 

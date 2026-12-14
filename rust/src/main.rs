@@ -22,6 +22,7 @@
 //! 3. **精排在 SQLite 侧做**。BM25 给宽召回（200 条），再用 ChromeRank /
 //!    新鲜度 / 标签 / 文件质量这 7 个信号重排 —— 每个信号都可解释。
 
+use std::io::Read;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1286,6 +1287,19 @@ fn open_engine(db: &Path, index_dir: &Path) -> anyhow::Result<Engine> {
     })
 }
 
+/// 递归收集目录下所有文件（用于预热顺序读）。
+fn collect_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_files(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "serve".to_string());
@@ -1320,18 +1334,60 @@ fn main() -> anyhow::Result<()> {
                 engine.channels.len()
             );
 
-            // 预热：首次查询某个词时要加载该词的倒排链和 mmap 页，
-            // 实测冷启动 233ms vs 热 15ms（15 倍差）。
-            // 这里对高频词各跑一次空查询，把页读进 cache —— 代价是启动多 1 秒，
-            // 换来第一个用户不撞尖刺。
+            // 预热分两层，缺一层都还会撞尖刺：
+            //
+            //   ① **顺序读整个索引目录**，把 mmap 页读进 page cache。
+            //      这是根治项。板子是 SD 卡，随机缺页一次 1-3ms，一个查询要
+            //      几百次缺页；顺序读 124 MiB 只要 1-2 秒，但之后所有查询都不
+            //      再等 IO。实测只做 ② 时，换一个没预热过的词仍有 255ms 尖刺。
+            //
+            //   ② **跑一遍高频词**，把对应 term 的倒排链解压进内存。
+            //      （倒排链解压是 CPU 活，不读文件也有成本。）
             {
+                let idx_dir = index_dir.clone();
                 let e2 = engine.clone();
                 std::thread::spawn(move || {
                     let t = std::time::Instant::now();
-                    for q in ["游戏", "破解", "视频", "写真", "apk", "漫画", "音乐", "软件"] {
+
+                    let mut files: Vec<PathBuf> = Vec::new();
+                    collect_files(&idx_dir, &mut files);
+                    let mut buf = vec![0u8; 1 << 20];
+                    for f in &files {
+                        if let Ok(mut fh) = std::fs::File::open(f) {
+                            // 只读不解析，目的仅是触发缺页把页填进 cache
+                            while let Ok(n) = fh.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                std::hint::black_box(&buf[..n]);
+                            }
+                        }
+                    }
+                    let d_read = t.elapsed();
+
+                    // 词表按「前端分类条 + 已知高频意图」铺。目标是把首次触达
+                    // 的倒排链解压成本提前付掉：解压是纯 CPU，暖过的词 1-2ms，
+                    // 没暖过的高 DF 词（如「安卓」）首次要 40-50ms。
+                    for q in [
+                        // 分类条
+                        "游戏", "软件", "视频", "图片", "电子书", "音乐", "吃瓜",
+                        // 内容形态
+                        "破解", "写真", "漫画", "小说", "apk", "mp4", "zip", "pdf",
+                        // 题材
+                        "露出", "汉化", "无码", "cosplay", "里番", "福利", "本子",
+                        "番剧", "成人", "自拍", "网红", "套图", "壁纸", "合集",
+                        // 玩法/平台
+                        "slg", "rpg", "asmr", "mod", "dlc", "单机", "内购",
+                        "安卓", "原神", "崩坏", "绝区零", "鸣潮", "网盘", "节点",
+                    ] {
                         let _ = search_body(&e2, q, 0, "", false, 0);
                     }
-                    eprintln!("tgsearch: 预热完成 {:.0}ms", t.elapsed().as_secs_f64() * 1000.0);
+                    eprintln!(
+                        "tgsearch: 预热完成（顺序读 {} 个文件 {:.0}ms，词表 {:.0}ms）",
+                        files.len(),
+                        d_read.as_secs_f64() * 1000.0,
+                        (t.elapsed() - d_read).as_secs_f64() * 1000.0
+                    );
                 });
             }
 
@@ -1350,7 +1406,7 @@ fn main() -> anyhow::Result<()> {
                     .route("/themes", get(handle_themes))
                     .route("/.well-known/agent.json", get(handle_agent))
                     .route("/static/*path", get(handle_static))
-                    .route("/img/{cid}/{mid}", get(handle_image))
+                    .route("/img/:cid/:mid", get(handle_image))
                     .route("/", get(handle_index_html))
                     .with_state(engine.clone());
 
