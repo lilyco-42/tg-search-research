@@ -47,12 +47,16 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add aarch64-unknown-linux-musl
-      - name: Install aarch64 cross linker
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Install cargo-zigbuild + zig (musl 工具链)
+        # 用 zig cc 作 C 编译器/链接器，而不是 aarch64-linux-gnu-gcc：
+        # glibc 交叉头会把 sqlite3.c/ring 带进 __memcpy_chk/open64 等 glibc 专有
+        # 符号，musl 静态链接找不到。zig 自带 musl 头与 libc，一次到位。
+        run: |
+          pip install --user ziglang
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          cargo install cargo-zigbuild --locked
       - name: Build static binary
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --target aarch64-unknown-linux-musl
+        run: cargo zigbuild --release --target aarch64-unknown-linux-musl
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
