@@ -48,14 +48,8 @@ use tokio::sync::RwLock;
 mod cli;
 
 // ============================================================================
-// 分词：索引侧与查询侧必须同一套
+// 分词：索引侧与查询侧必须同一套（实现全部在 lilyco-search）
 // ============================================================================
-
-/// 一个「run」= 连续 CJK，或连续 ASCII（含 `_.-/`）。
-///
-/// 为什么不用 Unicode word boundary：中文没有空格，按空白切分等于整句一个词。
-/// 按 CJK/ASCII 分段后各自做 ngram，是唯一同时满足「游戏」两字和「游」单字的切法。
-// 分词与查询计划全部复用 lilyco-search，不再在业务代码里维护第二份实现。
 //
 // 为什么必须「同一个实现」：索引侧和查询侧切法一旦不一致，切出来的 gram
 // 对不上，命中率不是变差而是归零。把这份逻辑留在业务 crate 里，就永远有
@@ -63,6 +57,9 @@ mod cli;
 //
 // 注意：索引侧不直接调 `grams`——原文交给 tantivy 的 `ng` 分词器完成切分，
 // 那个分词器内部用的是同一个 1..=2 gram 规则（见 register_tokenizer）。
+//
+// 查询侧用 `lilyco_search::query_plan()` 生成单字 Must + 双字 Should 的
+// 布尔结构，见 `search_body`。
 
 
 // ============================================================================
@@ -640,8 +637,10 @@ fn search_body(
     if !page_rows.is_empty() {
         let ph = vec!["(?,?)"; page_rows.len()].join(",");
         let sql = format!(
+            // 注意：不回取 views/forwards/reactions/txt_len——四者只用于排序，
+            // 已在 fast field 里读过。回表只为「展示」取字段，列越少 IO 越少。
             "SELECT channel, id, date_ts, text, file_name, size, mime, mime_class, \
-                    category, duration, width, height, views, forwards, reactions, txt_len \
+                    category, duration, width, height \
              FROM messages WHERE (channel, id) IN (VALUES {ph})"
         );
         let mut flat: Vec<rusqlite::types::Value> = Vec::with_capacity(page_rows.len() * 2);
@@ -823,10 +822,6 @@ struct MsgMeta {
     duration: Option<i64>,
     width: Option<i64>,
     height: Option<i64>,
-    views: Option<i64>,
-    forwards: Option<i64>,
-    reactions: Option<i64>,
-    txt_len: i64,
 }
 
 fn row_to_meta_at(r: &Row, base: usize) -> rusqlite::Result<MsgMeta> {
@@ -841,10 +836,6 @@ fn row_to_meta_at(r: &Row, base: usize) -> rusqlite::Result<MsgMeta> {
         duration: r.get(base + 7)?,
         width: r.get(base + 8)?,
         height: r.get(base + 9)?,
-        views: r.get(base + 10)?,
-        forwards: r.get(base + 11)?,
-        reactions: r.get(base + 12)?,
-        txt_len: r.get(base + 13).unwrap_or(0),
     })
 }
 

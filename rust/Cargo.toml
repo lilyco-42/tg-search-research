@@ -16,12 +16,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tantivy = "0.22"
 # 检索内核：中文 1/2-gram 分词 + 三档匹配 + 可解释精排
-lilyco-search = { path = "/home/lilyco/work/lilyco/lilyco-search" }
+lilyco-search = { path = "/home/lilyco/work/lilyco/crates/lilyco-search" }
 anyhow = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # lilyco：单 struct 派生 CLI / MCP / Web 四端的框架
 # 只开 headless（CLI + MCP），不拉 crossterm/tokio 平台重依赖
-lilyco = { path = "/home/lilyco/work/lilyco/lilyco", default-features = false }
+lilyco = { path = "/home/lilyco/work/lilyco/crates/lilyco", default-features = false }
 
 [profile.release]
 opt-level = 3
