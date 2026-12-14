@@ -19,6 +19,18 @@ const CATS: [string, string][] = [
 const DEBOUNCE = 300;
 const PAGE = 20;
 
+/**
+ * 分类筛选 chip 的共享样式。
+ *
+ * 视觉高度保持 30px（分类条有 18 个按钮，做成 44px 会占据半屏），
+ * 但用 `::after` 把**触控热区**扩到 44px —— 手指点 30px 的按钮很容易点空，
+ * 这是 iOS/Android HIG 的硬要求。伪元素不参与布局，所以视觉不变。
+ */
+const CHIP =
+  "relative min-h-[30px] rounded-lg px-2.5 text-[11.5px] transition-colors " +
+  "after:absolute after:left-0 after:top-1/2 after:h-11 after:w-full " +
+  "after:-translate-y-1/2 after:content-['']";
+
 export default function App() {
   const [q, setQ] = useState("");
   const [hits, setHits] = useState<Hit[]>([]);
@@ -206,7 +218,7 @@ export default function App() {
             ) : (
               <button
                 type="submit"
-                className="min-h-[36px] shrink-0 rounded-xl bg-[var(--accent)] px-3.5 text-[13px] font-semibold text-white active:opacity-80"
+                className="min-h-[44px] shrink-0 rounded-xl bg-[var(--accent)] px-3.5 text-[13px] font-semibold text-white active:opacity-80"
                 style={{ touchAction: "manipulation" }}
               >
                 搜索
@@ -225,7 +237,7 @@ export default function App() {
               <button
                 key={v || "all"}
                 onClick={() => pickCat(v)}
-                className={`min-h-[30px] rounded-lg px-2.5 text-[11.5px] transition-colors ${
+                className={`${CHIP} ${
                   on
                     ? "bg-[var(--accent)] font-semibold text-white"
                     : "border border-[var(--line)] text-[var(--ink-dim)] active:bg-[var(--panel-2)]"
@@ -238,7 +250,7 @@ export default function App() {
           })}
           <button
             onClick={toggleFile}
-            className={`min-h-[30px] rounded-lg px-2.5 text-[11.5px] transition-colors ${
+            className={`${CHIP} ${
               fileOnly
                 ? "bg-[var(--accent-2)] font-semibold text-black"
                 : "border border-[var(--line)] text-[var(--ink-dim)] active:bg-[var(--panel-2)]"
@@ -256,7 +268,7 @@ export default function App() {
               <button
                 key={s}
                 onClick={() => submit(s)}
-                className="flex min-h-[40px] items-center justify-center rounded-xl border border-[var(--line)] px-2 text-[12.5px] text-[var(--ink-dim)] active:bg-[var(--panel-2)]"
+                className="flex min-h-[44px] items-center justify-center rounded-xl border border-[var(--line)] px-2 text-[12.5px] text-[var(--ink-dim)] active:bg-[var(--panel-2)]"
                 style={{ touchAction: "manipulation" }}
               >
                 {s}
