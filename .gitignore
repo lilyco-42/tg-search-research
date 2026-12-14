@@ -14,3 +14,6 @@ __pycache__/
 index/
 thumbs/
 *.log
+# 凭据与机器人运行数据（绝不入库）
+bot.env
+bot-data/

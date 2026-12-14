@@ -48,9 +48,9 @@ fn run_search(a: &SearchCmd, _ctx: &Context) -> Result<serde_json::Value, AppErr
     let idx = std::env::var("TGSEARCH_INDEX")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("index"));
-    let engine = open_engine(&db, &idx)
-        .map_err(|e| AppError::Runtime(format!("装载索引失败: {e}")))?;
-    let mut r = search_body(&engine, &a.q, a.page, &a.cat, a.file, a.min_size)
+    let engine =
+        open_engine(&db, &idx).map_err(|e| AppError::Runtime(format!("装载索引失败: {e}")))?;
+    let mut r = search_body(&engine, &a.q, a.page, &a.cat, a.file, a.min_size, a.limit)
         .map_err(|e| AppError::Runtime(e.to_string()))?;
     r.hits.truncate(a.limit);
     serde_json::to_value(&r).map_err(|e| AppError::Runtime(e.to_string()))
@@ -72,8 +72,8 @@ fn run_channels(a: &ChannelsCmd, _ctx: &Context) -> Result<serde_json::Value, Ap
     let idx = std::env::var("TGSEARCH_INDEX")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("index"));
-    let engine = open_engine(&db, &idx)
-        .map_err(|e| AppError::Runtime(format!("装载索引失败: {e}")))?;
+    let engine =
+        open_engine(&db, &idx).map_err(|e| AppError::Runtime(format!("装载索引失败: {e}")))?;
     let needle = a.search.to_lowercase();
     let rows: Vec<serde_json::Value> = engine
         .channels
@@ -116,8 +116,8 @@ fn run_stats(a: &StatsCmd, _ctx: &Context) -> Result<serde_json::Value, AppError
     let idx = std::env::var("TGSEARCH_INDEX")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("index"));
-    let engine = open_engine(&db, &idx)
-        .map_err(|e| AppError::Runtime(format!("装载索引失败: {e}")))?;
+    let engine =
+        open_engine(&db, &idx).map_err(|e| AppError::Runtime(format!("装载索引失败: {e}")))?;
     let conn = engine.db.lock().unwrap();
     let messages: i64 = conn
         .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
@@ -131,9 +131,9 @@ fn run_stats(a: &StatsCmd, _ctx: &Context) -> Result<serde_json::Value, AppError
         "tags": tags,
     });
     if a.verbose {
-        if let Ok(mut st) = conn.prepare(
-            "SELECT category, count(*) FROM messages GROUP BY category ORDER BY 2 DESC",
-        ) {
+        if let Ok(mut st) = conn
+            .prepare("SELECT category, count(*) FROM messages GROUP BY category ORDER BY 2 DESC")
+        {
             let cats: Vec<serde_json::Value> = st
                 .query_map([], |r| {
                     Ok(serde_json::json!({
@@ -163,24 +163,36 @@ pub fn build_registry() -> Registry {
     for cmd in [
         RegisteredCommand::new("search", named::<SearchCmd>("search")).with_handler(Arc::new(
             |ctx: &Context, args: &serde_json::Value| {
-                let map: std::collections::HashMap<String, serde_json::Value> =
-                    args.as_object().cloned().unwrap_or_default().into_iter().collect();
+                let map: std::collections::HashMap<String, serde_json::Value> = args
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
                 let a = SearchCmd::from_args(&map)?;
                 run_search(&a, ctx)
             },
         )),
-        RegisteredCommand::new("channels", named::<ChannelsCmd>("channels")).with_handler(Arc::new(
-            |ctx: &Context, args: &serde_json::Value| {
-                let map: std::collections::HashMap<String, serde_json::Value> =
-                    args.as_object().cloned().unwrap_or_default().into_iter().collect();
+        RegisteredCommand::new("channels", named::<ChannelsCmd>("channels")).with_handler(
+            Arc::new(|ctx: &Context, args: &serde_json::Value| {
+                let map: std::collections::HashMap<String, serde_json::Value> = args
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
                 let a = ChannelsCmd::from_args(&map)?;
                 run_channels(&a, ctx)
-            },
-        )),
+            }),
+        ),
         RegisteredCommand::new("stats", named::<StatsCmd>("stats")).with_handler(Arc::new(
             |ctx: &Context, args: &serde_json::Value| {
-                let map: std::collections::HashMap<String, serde_json::Value> =
-                    args.as_object().cloned().unwrap_or_default().into_iter().collect();
+                let map: std::collections::HashMap<String, serde_json::Value> = args
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
                 let a = StatsCmd::from_args(&map)?;
                 run_stats(&a, ctx)
             },

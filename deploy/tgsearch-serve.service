@@ -1,0 +1,20 @@
+[Unit]
+Description=tgsearch API service (tantivy search, 8080)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/radxa/tgs
+Environment=TGSEARCH_DB=/home/radxa/tgs/tgsearch.db
+Environment=TGSEARCH_INDEX=/home/radxa/tgs/index
+Environment=TGSEARCH_WEB=/home/radxa/tgs/web
+Environment=TGSEARCH_CACHE=/home/radxa/tgs/thumbs
+Environment=TGSEARCH_PORT=8080
+ExecStart=/home/radxa/tgs/tgsearch serve
+Restart=always
+RestartSec=3
+StandardOutput=append:/home/radxa/tgs/serve.log
+StandardError=append:/home/radxa/tgs/serve.log
+
+[Install]
+WantedBy=default.target

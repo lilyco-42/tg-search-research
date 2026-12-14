@@ -1,17 +1,22 @@
-# TG 频道检索：24 方案实测选型 → 已落地 Rust 服务
+# TG 频道检索：24 方案实测选型 → 已落地 Rust 服务 + 搜索机器人
 
-> **已交付**：`rust/` 是用 Rust + tantivy + axum + lilyco 重写的服务端，
-> 单个 6.6 MiB 静态二进制跑在 Radxa 板上，索引账号已加入的**全部 207 个频道**。
+> **已交付 v1.0.0**：`rust/` 是用 Rust + tantivy + axum + lilyco 重写的服务端，
+> 单个 8.6 MiB 静态二进制跑在 Radxa 板上，索引账号已加入的**全部 207 个频道**。
 > 实测 200 频道 / 37 万条，板端查询 p50 15 ms；
 > 1000 频道压测 p50 2.7 ms —— **延迟与频道数无关**。
 >
-> 检索内核已抽成独立 crate [`lilyco-search`](../lilyco/lilyco-search)：
+> 检索内核已抽成独立 crate [`lilyco-search`](https://github.com/Lyco-team/lilyco/tree/main/crates/lilyco-search)：
 > 中文 1/2-gram、三档匹配、可解释精排，纯算法层 `no_std`。
+>
+> 同时提供对标极搜的 Telegram 机器人 `tgsearch bot`（私聊 / `/search` / inline / 分页 / 分类），
+> 逐项对照与差距清单见 [`docs/11-对标极搜.md`](docs/11-对标极搜.md)。
 >
 > - 容量与索引策略 → [`docs/07-容量模型与索引策略.md`](docs/07-容量模型与索引策略.md)
 > - 标签与分类体系 → [`docs/08-标签与分类体系.md`](docs/08-标签与分类体系.md)
-> - 架构与实现 → [`docs/09-架构与实现.md`](docs/09-架构与实现.md)
+> - 架构与实现（含机器人） → [`docs/09-架构与实现.md`](docs/09-架构与实现.md)
 > - 抽取内核时修掉的四个缺陷 → [`docs/10-内核抽取时修掉的四个缺陷.md`](docs/10-内核抽取时修掉的四个缺陷.md)
+> - 对标极搜 → [`docs/11-对标极搜.md`](docs/11-对标极搜.md)
+> - 版本记录 → [`CHANGELOG.md`](CHANGELOG.md)
 >
 > 下面第一至九章是**选型过程**（为什么是 tantivy 而不是 Turso/SQLite/MongoDB），
 > 数字全部在板子上实测。
@@ -24,10 +29,56 @@
 ./deploy.sh                    # 交叉编译 + 部署 + 建索引 + 重启，一条命令
 
 tgsearch serve                 # HTTP :8080（页面 + API + 6 个自描述端点）
+tgsearch bot                   # Telegram 搜索机器人（需 TGSEARCH_BOT_TOKEN，见下）
 tgsearch cli search --q 露出    # lilyco CLI
 tgsearch mcp                   # MCP stdio server，Agent 可直接 tool call
 tgsearch index --rebuild       # 重建索引
 ```
+
+### 机器人 `tgsearch bot`
+
+| 入口 | 用法 |
+| --- | --- |
+| 私聊 | 直接发关键词：`游戏破解`、`日本写真` |
+| 命令 | `/search 关键词`、`/search +游戏 和平精英` |
+| inline | 任意聊天 `@<bot> 关键词`（需 BotFather `/setinline` 开启） |
+| 热门 | `/hot` 或 `/reso`（6 个高频种子词检索 + 精排，约 60ms） |
+| 频道 | `/ch 频道名` 或 `/daoh 频道名`（`t.me` 链接，按人数降序） |
+| 分类 | `/cats` 按钮，或 `/search +游戏/+视频/+软件/+电子书…` |
+| 其他 | `/start` `/help` `/stats` `/submit 链接` `/report 说明` |
+
+机器人**不重复打开索引**：走本机 `http://127.0.0.1:8080/api/*`，进程 RSS 约 4 MiB。
+部署用 `deploy/` 下的两个 systemd user unit + `bot.env`（模板见 `deploy/bot.env.example`，
+真实凭据不入库）。关键环境变量：`TGSEARCH_BOT_TOKEN`、`TGSEARCH_BOT_API`、
+`TGSEARCH_BOT_PROXY`（板子直连 Telegram 超时，走本机代理）、`TGSEARCH_BOT_PAGE`、
+`TGSEARCH_BOT_INLINE`、`TGSEARCH_BOT_SAFE`、`TGSEARCH_BOT_DATA`、`TGSEARCH_BOT_RATE`、
+`TGSEARCH_BOT_MAX`。
+
+公开安全：每用户 60 秒滑动窗口限流（默认 20 次）；翻页上限 20 页 / 120 条；
+关键词 ≤64 字、整页 3800 字节截断；`/submit`、`/report` 只追加 JSONL 不建库、不自动 join。
+409 Conflict（同一 token 有第二个 `getUpdates` 消费者）指数退避重试，不会退出刷屏。
+
+### 对标极搜
+
+极搜（[jisou.cc](https://jisou.cc) / `@TGSOcc`）是公开的 TG 中文搜索机器人，
+网站不设搜索框，命令有 `/search` `/reso` `/daoh` `/submit` `/ads` `/manage`。
+我们的对照结论（完整表格见 [`docs/11-对标极搜.md`](docs/11-对标极搜.md)）：
+
+| 维度 | 极搜 | tgsearch bot |
+| --- | --- | --- |
+| 入口 | 私聊 / `/search` / inline / 分页 | ✅ 对齐（inline 需 BotFather 开启） |
+| `/reso` 热门 | ✅ | ✅ `/reso` = `/hot`，6 种子词 + 8 信号精排 |
+| `/daoh` 导航 | ✅ 分类导航 | ✅ `/daoh` = `/ch`，按频道名/用户名搜，带 `t.me` 链接 |
+| `/submit` | ✅ | ✅ 落 JSONL，人工审核，不自动 join |
+| 中文分词/排序 | 宣传语义/同义词，未公开 | ✅ 1/2-gram + BM25 归一化 + 8 信号可解释精排，实测算得出 |
+| 数据源 | 公开频道/群组/机器人目录 | 账号已加入的 200 个频道元数据（37.2 万条），不批量 join |
+| 同义词/地区词表 | ✅ 宣传 | ❌ 未做（v1.1 候选，见 docs/11 §4） |
+| 跨频道去重 | ✅ 宣传 | ⚠️ 仅热门按 `(channel,msg)` 去重 |
+| 失效链接检测 | ✅ 宣传 | ❌ 红线：不碰文件、不抓链接；靠 `/report` |
+| `/ads` `/manage` / 建 bot 模板 | ✅ | ❌ 刻意不做 |
+
+我们多给：`/report`、`/stats`、可解释排序、开放 `/api/*` + MCP + `/llms.txt` +
+`openapi.json`。差距项不造假动作，全部写进 docs/11 的 v1.1 清单。
 
 | 项 | 实测 |
 | --- | --- |
@@ -333,14 +384,39 @@ python3 turso-inproc.py     # Turso 进程内真实延迟
 
 ---
 
+## 发布（v1.0.0）
+
+GitHub Release [`v1.0.0`](https://github.com/lilyco-42/tg-search-research/releases/tag/v1.0.0) 附件：
+
+| 附件 | 内容 |
+| --- | --- |
+| `tgsearch-aarch64-unknown-linux-musl` | 静态二进制（aarch64，musl，无动态库依赖） |
+| `tgsearch-web-dist-1.0.0.tar.gz` | 前端构建产物（解压到 `$TGSEARCH_WEB`） |
+| 源码 zip/tar.gz | GitHub 自动生成 |
+
+从源码构建（任意平台）：
+
+```bash
+# 依赖 lilyco / lilyco-search 走 git（https://github.com/Lyco-team/lilyco）
+cd rust && cargo build --release            # 本机
+cargo zigbuild --release --target aarch64-unknown-linux-musl   # 交叉静态
+cd ../web && bun install && bun run build   # 前端
+```
+
+许可：`MIT OR Apache-2.0`（见 `LICENSE`、`LICENSE-APACHE`）。
+
 ## 目录
 
 ```text
-bot/     采集与离线工具（Python + Telethon）
-rust/    Rust 服务（tantivy 索引 + axum HTTP + lilyco CLI/MCP）
-web/     React 19 + Vite + Tailwind v4
-docs/    00 结论 / 01 全量调研 / 02-05 各方案对比 / 06 排序 / 07 容量 / 08 标签分类 / 09 架构
-deploy.sh
+bot/        采集与离线工具（Python + Telethon）
+rust/       Rust 服务（tantivy 索引 + axum HTTP + lilyco CLI/MCP + bot）
+web/        React 19 + Vite + Tailwind v4
+docs/       00 结论 / 01 全量调研 / 02-05 各方案对比 / 06 排序 / 07 容量 /
+            08 标签分类 / 09 架构 / 10 四个缺陷 / 11 对标极搜
+deploy/     systemd user unit 与 bot.env 模板
+.github/    CI（rust fmt/clippy/test + aarch64-musl 构建 + web 构建）
+deploy.sh   一键部署脚本
+LICENSE / LICENSE-APACHE / CHANGELOG.md
 ```
 
 实测环境：Radxa Cubie A7A（8 核 A53 / 3.9 GiB RAM / 7.1 GiB SD）/ Debian 13 trixie / 内核 glibc 2.41。

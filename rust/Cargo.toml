@@ -1,9 +1,10 @@
 [package]
 name = "tgsearch"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2021"
 description = "Telegram 频道全量元数据搜索：tantivy 中文 1/2-gram + axum"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/lilyco-42/tg-search-research"
 
 [[bin]]
 name = "tgsearch"
@@ -16,12 +17,20 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tantivy = "0.22"
 # 检索内核：中文 1/2-gram 分词 + 三档匹配 + 可解释精排
-lilyco-search = { path = "/home/lilyco/work/lilyco/crates/lilyco-search" }
+# 默认用 git 依赖：发布源码包在任意机器/CI 都能直接构建。
+lilyco-search = { git = "https://github.com/Lyco-team/lilyco", branch = "main" }
+# 本地开发可切回 path（一次 cargo update -p lilyco-search 即可）：
+# lilyco-search = { path = "../../lilyco/crates/lilyco-search" }
 anyhow = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
+# Telegram Bot API 客户端（仅 `tgsearch bot` 用）。
+# 选 ureq 而不是 teloxide/reqwest：同步阻塞 + 单线程 long polling 就够，
+# 不引入 tokio 之外的异步运行时，交叉编译到 aarch64-musl 只要 rustls+ring。
+ureq = { version = "2", features = ["json"] }
 # lilyco：单 struct 派生 CLI / MCP / Web 四端的框架
 # 只开 headless（CLI + MCP），不拉 crossterm/tokio 平台重依赖
-lilyco = { path = "/home/lilyco/work/lilyco/crates/lilyco", default-features = false }
+lilyco = { git = "https://github.com/Lyco-team/lilyco", branch = "main", default-features = false }
+# lilyco = { path = "../../lilyco/crates/lilyco", default-features = false }
 
 [profile.release]
 opt-level = 3

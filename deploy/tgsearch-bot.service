@@ -1,0 +1,17 @@
+[Unit]
+Description=tgsearch Telegram search bot
+After=network-online.target tgsearch-serve.service
+Wants=tgsearch-serve.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/radxa/tgs
+EnvironmentFile=/home/radxa/tgs/bot.env
+ExecStart=/home/radxa/tgs/tgsearch bot
+Restart=always
+RestartSec=5
+StandardOutput=append:/home/radxa/tgs/bot.log
+StandardError=append:/home/radxa/tgs/bot.log
+
+[Install]
+WantedBy=default.target
