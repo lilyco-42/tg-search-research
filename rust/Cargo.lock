@@ -733,6 +733,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lilyco-search"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tantivy",
+ "thiserror",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1406,6 +1416,7 @@ dependencies = [
  "anyhow",
  "axum",
  "lilyco",
+ "lilyco-search",
  "rusqlite",
  "serde",
  "serde_json",

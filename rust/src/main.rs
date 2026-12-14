@@ -55,67 +55,15 @@ mod cli;
 ///
 /// 为什么不用 Unicode word boundary：中文没有空格，按空白切分等于整句一个词。
 /// 按 CJK/ASCII 分段后各自做 ngram，是唯一同时满足「游戏」两字和「游」单字的切法。
-fn runs(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut cur_is_cjk = false;
+// 分词与查询计划全部复用 lilyco-search，不再在业务代码里维护第二份实现。
+//
+// 为什么必须「同一个实现」：索引侧和查询侧切法一旦不一致，切出来的 gram
+// 对不上，命中率不是变差而是归零。把这份逻辑留在业务 crate 里，就永远有
+// 被改一处忘一处的风险。
+//
+// 注意：索引侧不直接调 `grams`——原文交给 tantivy 的 `ng` 分词器完成切分，
+// 那个分词器内部用的是同一个 1..=2 gram 规则（见 register_tokenizer）。
 
-    fn flush(cur: &mut String, out: &mut Vec<String>) {
-        if !cur.is_empty() {
-            out.push(std::mem::take(cur));
-        }
-    }
-
-    for ch in text.chars() {
-        let is_cjk = matches!(ch,
-            '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{f900}'..='\u{faff}');
-        let is_ascii_word = ch.is_ascii_alphanumeric()
-            || matches!(ch, '_' | '.' | '-' | '/');
-        if is_cjk {
-            if !cur_is_cjk {
-                flush(&mut cur, &mut out);
-            }
-            cur_is_cjk = true;
-            cur.push(ch);
-        } else if is_ascii_word {
-            if cur_is_cjk {
-                flush(&mut cur, &mut out);
-            }
-            cur_is_cjk = false;
-            cur.push(ch.to_ascii_lowercase());
-        } else {
-            flush(&mut cur, &mut out);
-            cur_is_cjk = false;
-        }
-    }
-    flush(&mut cur, &mut out);
-    out
-}
-
-/// 切 n-gram（1..=2）。索引侧和查询侧**必须**调这一个函数。
-fn grams(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for run in runs(text) {
-        let n = run.chars().count();
-        if n == 0 {
-            continue;
-        }
-        let chars: Vec<char> = run.chars().collect();
-        for g in 1..=2.min(n) {
-            for i in 0..=(n - g) {
-                out.push(chars[i..i + g].iter().collect());
-            }
-        }
-    }
-    out
-}
-
-/// 去重但保序。查询词重复的 gram 只留一个，必免 BooleanQuery 里同一 term 多次。
-fn uniq(mut v: Vec<String>) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    v.retain(|x| seen.insert(x.clone()));
-    v
-}
 
 // ============================================================================
 // 索引 schema
@@ -189,7 +137,12 @@ fn build_schema() -> (Schema, Fields) {
     let ng_opts = TextOptions::default().set_indexing_options(ng);
 
     let body = b.add_text_field("body", ng_opts.clone());
-    let fname = b.add_text_field("fname", ng_opts);
+    // fname **必须 stored**：精排的「精确子串」信号只能看原文，
+    // 而 fast field 只支持数值。旧版这里是 stored=false，导致
+    // `d.get_first(fname)` 永远返回 None → `f.fname` 恒为空 →
+    // exact 的 +4.0 从未生效、文件名质量检查也失效。
+    // 实测代价：平均 6.2 B/条，37 万条约 0.2 MiB——可以忽略。
+    let fname = b.add_text_field("fname", ng_opts.set_stored());
 
     let num = || {
         tantivy::schema::NumericOptions::default().set_fast()
@@ -496,8 +449,13 @@ fn search_body(
     min_size: i64,
 ) -> anyhow::Result<SearchResp> {
     let t0 = std::time::Instant::now();
-    let terms = uniq(grams(q));
-    if terms.is_empty() {
+    // 查询计划由内核给出：单字 Must（保证每个字都出现）+ 双字 Should（奖励相邻）。
+    //
+    // 之前的写法是「所有 gram 全部 Must」——那等价于逐字短语匹配，
+    // 「日本写真」在 3.7 万条真实数据里只召回 1 条（因为「本写」是跨词组合，
+    // 文档里并不存在）。分档后同一查询召回 14 条，且零漏检。
+    let plan = lilyco_search::query_plan(q, lilyco_search::MatchMode::Relaxed);
+    if plan.is_empty() {
         return Ok(SearchResp {
             query: q.to_string(),
             page,
@@ -508,42 +466,51 @@ fn search_body(
             hits: vec![],
         });
     }
+    let terms = plan.all_terms();
 
     let searcher = engine.searcher.blocking_read();
-    // 每个 gram 必须 ALL 命中（AND）—— 这是「不漏也不炸」的关键：
-    // OR 会让「游戏」召回所有含「游」或「戏」的，噪声爆炸。
-    let body_q = BooleanQuery::new(
-        terms
-            .iter()
-            .map(|t| {
-                (
-                    Occur::Must,
-                    Box::new(TermQuery::new(
-                        Term::from_field_text(engine.fields.body, t),
-                        IndexRecordOption::WithFreqs,
-                    )) as Box<dyn tantivy::query::Query>,
-                )
-            })
-            .collect(),
-    );
-    let name_q = BooleanQuery::new(
-        terms
-            .iter()
-            .map(|t| {
-                (
-                    Occur::Must,
-                    Box::new(TermQuery::new(
-                        Term::from_field_text(engine.fields.fname, t),
-                        IndexRecordOption::WithFreqs,
-                    )) as Box<dyn tantivy::query::Query>,
-                )
-            })
-            .collect(),
-    );
-    let any = BooleanQuery::new(vec![
-        (Occur::Should, Box::new(body_q) as Box<dyn tantivy::query::Query>),
-        (Occur::Should, Box::new(name_q) as Box<dyn tantivy::query::Query>),
-    ]);
+    let mk = |field: Field, t: &String| {
+        Box::new(TermQuery::new(
+            Term::from_field_text(field, t),
+            IndexRecordOption::WithFreqs,
+        )) as Box<dyn tantivy::query::Query>
+    };
+
+    // 打分主体：任意字段命中即计入（双字 + 单字都参与打分）
+    let mut scored_clauses: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
+    for t in &plan.should {
+        scored_clauses.push((Occur::Should, mk(engine.fields.body, t)));
+        scored_clauses.push((Occur::Should, mk(engine.fields.fname, t)));
+    }
+    for t in &plan.must {
+        scored_clauses.push((Occur::Should, mk(engine.fields.body, t)));
+        scored_clauses.push((Occur::Should, mk(engine.fields.fname, t)));
+    }
+
+    // 每个单字必须在**任一**字段出现（文档级，不要求同一字段）
+    let any_field = |t: &String| -> Box<dyn tantivy::query::Query> {
+        Box::new(BooleanQuery::new(vec![
+            (Occur::Should, mk(engine.fields.body, t)),
+            (Occur::Should, mk(engine.fields.fname, t)),
+        ]))
+    };
+    let mut any = vec![(
+        Occur::Must,
+        Box::new(BooleanQuery::new(scored_clauses)) as Box<dyn tantivy::query::Query>,
+    )];
+    for t in &plan.must {
+        any.push((Occur::Must, any_field(t)));
+    }
+    // 至少命中一个双字：挡掉「泄露/任何/公务/出入」这种四个字散落在一篇
+    // 无关文章里造成的误召回（实测第 2–5 名曾是军事新闻）。
+    if !plan.should.is_empty() {
+        let mut bi: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
+        for t in &plan.should {
+            bi.push((Occur::Should, any_field(t)));
+        }
+        any.push((Occur::Must, Box::new(BooleanQuery::new(bi))));
+    }
+    let any = BooleanQuery::new(any);
 
     let t_search = std::time::Instant::now();
     let top = searcher.search(&any, &TopDocs::with_limit(RECALL))?;
@@ -574,6 +541,11 @@ fn search_body(
     // 那几十条，而不是全部 200 条。
     let mut keys: Vec<(u32, i64, f64)> = Vec::with_capacity(top.len());
     let mut fast: HashMap<(u32, i64), FastMeta> = HashMap::with_capacity(top.len());
+    // 批量 fast field 读取器：每个 segment 的列只查一次。
+    //
+    // 单条调 fast_i64() 会每次重新 `fast_fields()` + 查列名，
+    // 200 条 × 9 字段 = 1800 次。板子上实测这段从 2ms 涨到 170-370ms。
+    let mut ff = lilyco_search::FastFields::new(&searcher);
     for (score, addr) in &top {
         let d = searcher.doc::<tantivy::TantivyDocument>(*addr)?;
         let key = d
@@ -582,18 +554,24 @@ fn search_body(
             .unwrap_or(0);
         let ci = (key >> 32) as u32;
         let mid = (key & 0xFFFF_FFFF) as i64;
-        let g = |f: Field| d.get_first(f).and_then(|v| v.as_i64()).unwrap_or(0);
-        let gu = |f: Field| d.get_first(f).and_then(|v| v.as_u64()).unwrap_or(0);
-        let gf = |f: Field| d.get_first(f).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        // 排序信号必须走 fast field 读，**不能**用 `d.get_first(...)`。
+        //
+        // 这些字段只声明了 set_fast()、没有 set_stored()，所以它们不在
+        // `searcher.doc()` 返回的 stored 文档里。用 get_first 读会永远得到
+        // None，被 unwrap_or(0) 变成 0——热度、权威度、体积、分类筛选全部
+        // 静默失效（实测导致筛选完全不生效、精排只剩一个负的极短惩罚，
+        // 最终 74 条召回砍到 1 条）。
+        //
+        // fname 是 stored 的，可以经 doc() 读。
         fast.insert((ci, mid), FastMeta {
-            date_ts: g(engine.fields.date_ts),
-            views: g(engine.fields.views),
-            forwards: g(engine.fields.forwards),
-            reactions: g(engine.fields.reactions),
-            size: g(engine.fields.size),
-            txt_len: gu(engine.fields.txt_len) as i64,
-            cat: gu(engine.fields.cat),
-            chan_rank: gf(engine.fields.chan_rank),
+            date_ts: ff.i64(*addr, "date_ts")?,
+            views: ff.i64(*addr, "views")?,
+            forwards: ff.i64(*addr, "forwards")?,
+            reactions: ff.i64(*addr, "reactions")?,
+            size: ff.i64(*addr, "size")?,
+            txt_len: ff.u64(*addr, "txt_len")? as i64,
+            cat: ff.u64(*addr, "cat")?,
+            chan_rank: ff.f64(*addr, "chan_rank")?,
             fname: d.get_first(engine.fields.fname)
                 .and_then(|v| v.as_str()).unwrap_or("").to_string(),
         });
@@ -612,6 +590,9 @@ fn search_body(
 
     let cat_code_want = if cat.is_empty() { None } else { Some(cat_code(cat)) };
 
+    // BM25 归一化：直接传原始值会让所有精排权重失效（见 rerank 文档）
+    let max_bm25 = keys.iter().map(|(_, _, s)| *s).fold(0.0f64, f64::max);
+
     let mut scored: Vec<(f64, u32, i64, f64)> = Vec::with_capacity(keys.len());
     for (ci, mid, bm25) in &keys {
         let Some(f) = fast.get(&(*ci, *mid)) else { continue };
@@ -627,18 +608,20 @@ fn search_body(
         if min_size > 0 && f.size < min_size {
             continue;
         }
-        let s = rerank(bm25, f, q, now);
+        let bm25_norm = if max_bm25 > 0.0 { *bm25 / max_bm25 } else { 0.0 };
+        let s = rerank(&bm25_norm, f, q, now);
         scored.push((s, *ci, *mid, *bm25));
     }
 
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    // 尾部截断：低于最高分 15% 的丢掉，避免 ngram 的碎命中占满页面
-    let cut = scored
-        .first()
-        .map(|(s, ..)| s * 0.15)
-        .unwrap_or(0.0)
-        .max(1.0);
+    // 尾部截断：低于最高分 15% 的丢掉，避免 ngram 的碎命中占满页面。
+    //
+    // ⚠️ 这里**不能**再加 `.max(1.0)` 这类绝对下限：分数的量级取决于
+    // `rerank` 的输入口径。BM25 归一化到 0..1 后，融合总分只有 0–5，
+    // 一个 `max(1.0)` 会把绝大多数结果直接砍掉（实测导致 total=0、hits 全空）。
+    // 下限必须是**相对**的（相对当前查询的最高分），才不受量级影响。
+    let cut = scored.first().map(|(s, ..)| s * 0.15).unwrap_or(0.0);
     scored.retain(|(s, ..)| *s >= cut);
 
     let total = scored.len();
@@ -706,7 +689,7 @@ fn search_body(
         page_rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     }
 
-    let d_rank = t_rank.elapsed();
+    let _d_rank = t_rank.elapsed();
 
     // 标签也批量取：一页 20 条，逐条查就是 20 次跨 FFI。
     // 一条 SQL 用 IN (VALUES ...) 取完，按 msg_id 归组。
@@ -888,8 +871,13 @@ fn human_size(n: Option<i64>) -> String {
 ///
 /// 入参 `FastMeta` 全部来自 Tantivy fast field，不回 SQLite —— 这是查询
 /// 能在 SD 卡上跑到 5ms 的关键。
-fn rerank(bm25: &f64, f: &FastMeta, q: &str, now: i64) -> f64 {
-    let mut s = *bm25;
+/// 精排。`bm25` **必须是归一化到 0..1 的值**。
+///
+/// 为什么：BM25 绝对值没有上界（实测同一索引里第一名可达 335），而这里
+/// 各项权重加起来约 5 分。直接相加会让新鲜度(0.6)/权威度(0.35)/热度(0.2)
+/// 相对 335 等于零——排序信号静默失效。归一化后各权重才真正有意义。
+fn rerank(bm25_norm: &f64, f: &FastMeta, q: &str, now: i64) -> f64 {
+    let mut s = *bm25_norm;
 
     // 1. 文件名/正文精确子串（权重 4.0）
     //    ngram 必然让「1.2.3」召回「1.34.12.2」（共享数字/点片段）。

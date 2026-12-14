@@ -14,7 +14,7 @@
 set -euo pipefail
 
 BOARD="${BOARD:-radxa@192.168.10.165}"
-REMOTE="${REMOTE:-\$HOME/tgs}"
+REMOTE="${REMOTE:-/home/radxa/tgs}"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 TARGET="aarch64-unknown-linux-musl"
 BIN="$ROOT/rust/target/$TARGET/release/tgsearch"
@@ -101,20 +101,20 @@ fi
 # ---------- 6. 重建索引 ----------
 if [[ $BIN_ONLY -eq 0 && $SYNC_DATA -eq 1 ]] || [[ $UI_ONLY -eq 0 && $SYNC_DATA -eq 0 ]]; then
   say "重建索引（板子上执行）"
-  ssh "$BOARD" "cd $REMOTE && TGSEARCH_DB=\$HOME/tgs/tgsearch.db \
-    TGSEARCH_INDEX=\$HOME/tgs/index ./tgsearch index --rebuild 2>&1 | tail -2"
+  ssh "$BOARD" "cd $REMOTE && TGSEARCH_DB=$REMOTE/tgsearch.db \
+    TGSEARCH_INDEX=$REMOTE/index ./tgsearch index --rebuild 2>&1 | tail -2"
 fi
 
 # ---------- 7. 重启 ----------
 say "重启服务"
 ssh "$BOARD" "pkill -9 -x tgsearch 2>/dev/null || true; sleep 1
   cd $REMOTE
-  export TGSEARCH_DB=\$HOME/tgs/tgsearch.db \
-         TGSEARCH_INDEX=\$HOME/tgs/index \
-         TGSEARCH_WEB=\$HOME/tgs/web \
-         TGSEARCH_CACHE=\$HOME/tgs/thumbs \
+  export TGSEARCH_DB=$REMOTE/tgsearch.db \
+         TGSEARCH_INDEX=$REMOTE/index \
+         TGSEARCH_WEB=$REMOTE/web \
+         TGSEARCH_CACHE=$REMOTE/thumbs \
          TGSEARCH_PORT=8080
-  setsid nohup ./tgsearch serve > ~/tgs/serve.log 2>&1 < /dev/null &
+  setsid nohup ./tgsearch serve > $REMOTE/serve.log 2>&1 < /dev/null &
   sleep 3
   curl -s --max-time 5 http://127.0.0.1:8080/api/health"
 
