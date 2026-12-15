@@ -3,6 +3,32 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.1.0] - 2026-12-15
+
+点击/停留行为信号（网站推荐式排序）+ 频道目录扩容。
+
+### Added
+
+- **行为信号（第 9 信号）**：`rust/src/behavior.rs`，匿名聚合计数（曝光/点击/停留），
+  30 天半衰期衰减，10 秒周期原子落盘 `behavior.json`；精排权重 0.6，冷启动为 0；
+  `POST /api/events`（`imp`/`click`/`stay`/`query`）、`GET /api/insights`（CTR、平均点击前
+  停留、停留满意率/存留率、热门查询、点击前列文档）、`GET /api/suggest`（真实查询热度推荐）
+- **前端埋点**：`web/src/track.ts` + `App.tsx` / `HitCard.tsx`，曝光、点击（带展示→点击
+  dwell_ms）、切词/翻页/隐藏/卸载停留结算；`sendBeacon`/`keepalive` 不阻塞交互
+- **机器人行为**：结果页/inline 曝光、`chosen_inline_result` 点击、下次交互结算停留；
+  `/ch` 频道目录分页（每页 8 条）+ 展示目录条目简介
+- **频道扩容**：`bot/dir_collect.py` 从消息内 `t.me` 链接只读解析公开频道目录（不 join、
+  不读消息，`directory.json` 150 条）；`collect.py` 新增 `--new-only` 与 `--proxy`，
+  新频道补 `participants`；`/api/channels` 合并已加入与公开目录（标注 `source`）
+- **文档**：docs/06 补行为信号公式、docs/09 补 §10、docs/11 对标更新
+
+### Fixed
+
+- 补齐漏采的 `@arknightsmod`（`明日方舟MOD`，242 条），重建索引后 201 频道 / 372,503 条
+- `/api/channels` 从索引侧车改读 SQLite `channels` 表，包含 0 消息受限频道
+
+[1.1.0]: https://github.com/lilyco-42/tg-search-research/releases/tag/v1.1.0
+
 ## [1.0.0] - 2026-12-15
 
 首个正式版本：Rust 重写的 Telegram 频道元数据检索服务 + 对标极搜的搜索机器人。

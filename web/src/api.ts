@@ -50,6 +50,16 @@ export interface ChannelInfo {
   kind: string;
   participants: number;
   n_msgs: number;
+  indexed?: boolean;
+  /** joined = 账号已加入且已索引消息；directory = 公开频道目录（仅元数据） */
+  source?: "joined" | "directory";
+  about?: string;
+}
+
+export interface SuggestResp {
+  queries: string[];
+  learned: number;
+  source: "behavior" | "default";
 }
 
 const BASE = "";
@@ -77,6 +87,21 @@ export async function stats(): Promise<StatsResp> {
   const r = await fetch(`${BASE}/api/stats`);
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return (await r.json()) as StatsResp;
+}
+
+/** 推荐搜索词：真实点击/搜索行为热的词优先，冷启动用种子兜底。 */
+export async function suggest(limit = 8): Promise<SuggestResp> {
+  const r = await fetch(`${BASE}/api/suggest?limit=${limit}`);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return (await r.json()) as SuggestResp;
+}
+
+/** 频道目录：已加入频道 + 公开频道目录（元数据）。 */
+export async function channels(q = ""): Promise<ChannelInfo[]> {
+  const p = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : "";
+  const r = await fetch(`${BASE}/api/channels${p}`);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return (await r.json()) as ChannelInfo[];
 }
 
 /** 分类 → 中文名 + 强调色。分类是后端给的事实，前端只负责展示。 */

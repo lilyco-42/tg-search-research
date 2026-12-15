@@ -22,6 +22,8 @@
     python3 collect.py --only lps999        # 只做某频道（可重复）
     python3 collect.py --list               # 只列频道
     python3 collect.py --skip-existing      # 已有数据的频道跳过（断点续跑）
+    python3 collect.py --new-only           # 只采新频道（不重采已有的），配合 --cap
+    python3 collect.py --only arknightsmod --cap 3000 --proxy socks5://127.0.0.1:7897
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 # ---------- 凭据与会话 ----------
 
@@ -50,6 +53,16 @@ def _cred(name: str) -> str:
         except OSError:
             pass
     return os.environ.get(f"TGMIRROR_{name.upper()}", "").strip()
+
+
+def parse_proxy(url: str | None):
+    """socks5://127.0.0.1:7897 → Telethon proxy tuple；空串返回 None（直连）。"""
+    if not url:
+        return None
+    u = urlparse(url)
+    if u.scheme not in ("socks5", "socks4", "http"):
+        raise SystemExit(f"不支持的代理协议：{url}")
+    return (u.scheme, u.hostname, u.port or (1080 if u.scheme.startswith("socks") else 8080))
 
 
 def _session_copy() -> Path:
@@ -385,6 +398,22 @@ INSERT OR REPLACE INTO messages (
 
 # ---------- 采集 ----------
 
+# 更宽的频道/群元数据（participants_count 在 iter_dialogs 里常是 None，
+# 以前导致 /api/channels 按人数排序失效）。只在建/更新 channels 行时多查一次。
+async def _channel_meta(client, ent) -> dict:
+    meta: dict = {}
+    try:
+        from telethon.tl.functions.channels import GetFullChannelRequest
+        if type(ent).__name__ == "Channel":
+            full = await client(GetFullChannelRequest(ent))
+            fc = full.full_chat
+            meta["participants"] = getattr(fc, "participants_count", None)
+            meta["about"] = (getattr(fc, "about", "") or "")[:200]
+    except Exception:
+        pass
+    return meta
+
+
 async def collect_channel(client, ent, dialogs_meta: dict, cap: int,
                           conn: sqlite3.Connection, delay: float) -> dict:
     """读一个频道最新 cap 条，写库。返回统计。"""
@@ -537,7 +566,8 @@ async def run(args) -> int:
     sess = _session_copy()
     from telethon import TelegramClient
 
-    client = TelegramClient(str(sess), int(api_id), api_hash)
+    client = TelegramClient(str(sess), int(api_id), api_hash,
+                            proxy=parse_proxy(getattr(args, "proxy", "")))
     await client.connect()
     if not await client.is_user_authorized():
         raise SystemExit("session 未授权")
@@ -545,12 +575,20 @@ async def run(args) -> int:
     try:
         dialogs = []
         meta: dict[int, dict] = {}
+        existing: set[str] = set()
+        for (cid_prev,) in conn.execute(
+                "SELECT cid FROM channels WHERE complete=1"):
+            existing.add(cid_prev)
         async for d in client.iter_dialogs():
             ent = d.entity
             if type(ent).__name__ not in ("Channel", "Chat"):
                 continue
             if args.only and (getattr(ent, "username", "") or "") not in args.only \
                     and str(ent.id) not in args.only:
+                continue
+            cid_guess = (f"-100{ent.id}" if type(ent).__name__ == "Channel"
+                         else str(ent.id))
+            if getattr(args, "new_only", False) and cid_guess in existing:
                 continue
             dialogs.append(ent)
             meta[ent.id] = {
@@ -560,6 +598,12 @@ async def run(args) -> int:
                          else "group"),
                 "participants": getattr(ent, "participants_count", None),
             }
+        # 补齐人数：iter_dialogs 里 participants_count 常缺失（实测 200 个里 150+ 为 None）
+        for ent in dialogs:
+            if meta[ent.id].get("participants") is None:
+                extra = await _channel_meta(client, ent)
+                if extra.get("participants"):
+                    meta[ent.id]["participants"] = extra["participants"]
 
         dialogs.sort(key=lambda e: -(meta.get(e.id, {}).get("participants") or 0))
         if args.limit:
@@ -616,7 +660,11 @@ def main() -> int:
                     help="只做指定 username 或 id（可重复）")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--skip-existing", action="store_true")
+    ap.add_argument("--new-only", action="store_true",
+                    help="只采集 channels 表里还没有的频道（新增频道用，不重采旧频道）")
     ap.add_argument("--delay", type=float, default=0.0)
+    ap.add_argument("--proxy", default=os.environ.get("TGSEARCH_TG_PROXY", ""),
+                    help="socks5://127.0.0.1:7897；板子上直连 Telegram 超时必须走代理")
     a = ap.parse_args()
     return asyncio.run(run(a))
 

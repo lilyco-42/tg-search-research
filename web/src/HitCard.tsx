@@ -161,10 +161,13 @@ export const HitCard = memo(function HitCard({
   hit,
   terms,
   index,
+  onOpen,
 }: {
   hit: Hit;
   terms: string[];
   index: number;
+  /** 点击回调：用于匿名上报点击/停留，不阻塞跳转 */
+  onOpen?: () => void;
 }) {
   // 卡片依次入场，最多延迟 0.35s，长列表不会等太久
   const delay = Math.min(index, 10) * 0.035;
@@ -177,6 +180,11 @@ export const HitCard = memo(function HitCard({
       onClick={(e) => {
         // 手机：tg:// 深链直接拉起 app；桌面/无法处理时 700ms 后回退 web 链接
         e.preventDefault();
+        try {
+          onOpen?.();
+        } catch {
+          /* 埋点失败不能阻止打开 */
+        }
         const t = window.setTimeout(() => {
           window.location.href = hit.link;
         }, 700);

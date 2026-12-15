@@ -195,7 +195,12 @@ impl Tg {
             &json!({
                 "offset": offset,
                 "timeout": timeout,
-                "allowed_updates": ["message", "inline_query", "callback_query"],
+                "allowed_updates": [
+                    "message",
+                    "inline_query",
+                    "callback_query",
+                    "chosen_inline_result"
+                ],
             }),
         )?;
         serde_json::from_value(r).map_err(|e| TgError::Fatal(format!("update 解析失败: {e}")))
@@ -297,6 +302,19 @@ struct Update {
     inline_query: Option<InlineQuery>,
     #[serde(default)]
     callback_query: Option<CallbackQuery>,
+    #[serde(default)]
+    chosen_inline_result: Option<ChosenInlineResult>,
+}
+
+/// 用户从 inline 结果里**真正选中**了一条：这是机器人侧唯一的真实点击信号。
+#[derive(Debug, Deserialize)]
+struct ChosenInlineResult {
+    #[serde(default)]
+    result_id: String,
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    from: Option<User>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -404,6 +422,10 @@ pub struct ChannelHit {
     pub participants: i64,
     #[serde(default)]
     pub n_msgs: i64,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub about: String,
 }
 
 impl ChannelHit {
@@ -418,6 +440,9 @@ impl ChannelHit {
     fn link(&self) -> String {
         if !self.username.is_empty() {
             format!("https://t.me/{}", self.username)
+        } else if self.cid.starts_with("bot") || self.cid.starts_with("dir:") {
+            // 没有用户名的目录条目（bot / 私密频道）不编造链接
+            String::new()
         } else {
             let digits = self.cid.trim_start_matches("-100");
             format!("https://t.me/c/{digits}")
@@ -491,6 +516,14 @@ impl Search {
             .map_err(|e| format!("检索服务不可用: {e}"))?;
         r.into_json::<Vec<ChannelHit>>()
             .map_err(|e| format!("频道响应解析失败: {e}"))
+    }
+
+    /// 匿名行为上报（曝光等）。失败静默：埋点不能影响搜索。
+    fn event(&self, body: Value) {
+        let _ = self
+            .agent
+            .post(&format!("{}/api/events", self.base))
+            .send_json(body);
     }
 
     /// 健康检查：`serve` 是否已经起来了。机器人启动前必须确认，
@@ -870,6 +903,8 @@ pub struct Bot {
     paging: HashMap<String, (String, usize)>,
     /// 每个用户的滑动窗口查询时间戳（秒）。公开机器人限流用。
     rate: HashMap<i64, Vec<i64>>,
+    /// 每个用户最近一次看到结果页的时刻，下次交互时结算停留（“存留率”口径）。
+    stay: HashMap<i64, (String, std::time::Instant)>,
 }
 
 impl Bot {
@@ -887,6 +922,7 @@ impl Bot {
             me,
             paging: HashMap::new(),
             rate: HashMap::new(),
+            stay: HashMap::new(),
         })
     }
 
@@ -976,6 +1012,31 @@ impl Bot {
         }
     }
 
+    /// 结算上一个结果页的停留时长（≥5 秒算满意）。只在用户下一次交互时上报，
+    /// 不做定时器，也不保存任何用户身份信息。
+    fn flush_stay(&mut self, uid: i64) {
+        if let Some((q, t)) = self.stay.remove(&uid) {
+            let ms = t.elapsed().as_millis().min(3_600_000) as u64;
+            if ms >= 1_000 {
+                self.search.event(json!({
+                    "type": "stay",
+                    "q": q,
+                    "sid": format!("tg:{uid}"),
+                    "ms": ms,
+                    "clicked": false,
+                }));
+            }
+        }
+    }
+
+    fn mark_stay(&mut self, uid: i64, q: &str) {
+        if self.stay.len() > 2_000 && !self.stay.contains_key(&uid) {
+            self.stay.clear();
+        }
+        self.stay
+            .insert(uid, (q.to_string(), std::time::Instant::now()));
+    }
+
     fn handle_update(&mut self, u: Update) -> Result<(), String> {
         if let Some(q) = u.inline_query {
             return self.on_inline(q).map_err(|e| e.to_string());
@@ -985,6 +1046,10 @@ impl Bot {
         }
         if let Some(m) = u.message {
             return self.on_message(m).map_err(|e| e.to_string());
+        }
+        if let Some(c) = u.chosen_inline_result {
+            self.on_chosen_inline(c);
+            return Ok(());
         }
         Ok(())
     }
@@ -997,6 +1062,8 @@ impl Bot {
         if trimmed.is_empty() {
             return Ok(());
         }
+        let uid_pre = m.from.as_ref().map(|u| u.id).unwrap_or(0);
+        self.flush_stay(uid_pre);
         // 群里只在 @ 到自己时才响应，否则任何一句话都会被当成搜索词。
         // 忽略机器人自己发的消息（搜索回复文本里含 @bot 时可能回环自触发）。
         if m.from.as_ref().map(|u| u.id == self.me.id).unwrap_or(false) {
@@ -1040,7 +1107,9 @@ impl Bot {
                 }
             }
             // 对标极搜 `/daoh`：按频道名/用户名找频道（不是找消息）
-            Some("ch") | Some("channels") | Some("daoh") => self.send_channels(m.chat.id, arg),
+            Some("ch") | Some("channels") | Some("daoh") => {
+                self.send_channels(m.chat.id, None, arg, 0, uid)
+            }
             // 对标极搜 `/reso` 的“今日热门”
             Some("reso") => self.send_hot(m.chat.id, None, 0, ""),
             Some(other) => {
@@ -1068,6 +1137,29 @@ impl Bot {
                 self.search_and_send(m.chat.id, q, 0, "", uid)
             }
         }
+    }
+
+    /// inline 结果被选中 = 一次真实点击。`result_id` 就是 `channel:msg_id`。
+    fn on_chosen_inline(&mut self, c: ChosenInlineResult) {
+        let Some((channel, mid)) = c.result_id.rsplit_once(':') else {
+            return;
+        };
+        let Ok(msg_id) = mid.parse::<i64>() else {
+            return;
+        };
+        let uid = c.from.as_ref().map(|u| u.id).unwrap_or(0);
+        if c.query.trim().is_empty() || channel.is_empty() {
+            return;
+        }
+        self.search.event(json!({
+            "type": "click",
+            "q": c.query,
+            "sid": format!("tg:{uid}"),
+            "channel": channel,
+            "msg_id": msg_id,
+            "pos": 0,
+            "dwell_ms": 0,
+        }));
     }
 
     // ---- inline（群里 @bot 关键词）----
@@ -1163,6 +1255,16 @@ impl Bot {
                 },
             }));
         }
+        self.search.event(json!({
+            "type": "imp",
+            "q": q,
+            "sid": format!("tg:{uid}"),
+            "items": hits
+                .iter()
+                .take(self.cfg.inline_max)
+                .map(|h| json!([h.channel.clone(), h.msg_id]))
+                .collect::<Vec<_>>(),
+        }));
         self.tg
             .answer_inline(json!({
                 "inline_query_id": iq.id,
@@ -1177,8 +1279,28 @@ impl Bot {
     // ---- 分页回调 ----
 
     fn on_callback(&mut self, cb: CallbackQuery) -> Result<(), String> {
+        let uid_cb = cb.from.as_ref().map(|u| u.id).unwrap_or(0);
+        self.flush_stay(uid_cb);
         let data = cb.data.clone().unwrap_or_default();
         let (kind, rest) = data.split_once('|').unwrap_or((data.as_str(), ""));
+        // `ch|page|qkey`：频道目录翻页
+        if kind == "ch" {
+            let (p, qkey) = rest.split_once('|').unwrap_or((rest, ""));
+            let page: usize = p.parse().unwrap_or(0);
+            let _ = self.tg.answer_callback(&cb.id, "");
+            let uid = cb.from.as_ref().map(|u| u.id).unwrap_or(0);
+            let query = self
+                .paging
+                .get(&format!("{uid}|ch:{qkey}"))
+                .map(|(q, _)| q.clone())
+                .unwrap_or_else(|| qkey.to_string());
+            if let Some(msg) = cb.message {
+                return self
+                    .send_channels(msg.chat.id, Some(msg.message_id), &query, page, uid)
+                    .map_err(|e| e.to_string());
+            }
+            return Ok(());
+        }
         // `h|page|cat`：热门翻页，没有查询词（cat 可能为空）
         if kind == "h" {
             let (p, cat) = rest.split_once('|').unwrap_or((rest, ""));
@@ -1467,8 +1589,24 @@ impl Bot {
             out.push_str("\n\n");
         }
 
+        // 匿名曝光：只报频道+消息 id + 会话 sid，用于 CTR 分母
+        self.search.event(json!({
+            "type": "imp",
+            "q": query,
+            "sid": format!("tg:{uid}"),
+            "items": all
+                .iter()
+                .skip(start)
+                .take(page_size.min(50))
+                .map(|h| json!([h.channel.clone(), h.msg_id]))
+                .collect::<Vec<_>>(),
+        }));
         let kb = page_keyboard(query, page, total_shown, page_size, cat);
-        self.send_or_edit(chat_id, edit_msg, out.trim_end(), kb)
+        let r = self.send_or_edit(chat_id, edit_msg, out.trim_end(), kb);
+        if r.is_ok() {
+            self.mark_stay(uid, query);
+        }
+        r
     }
 
     /// 记住「用户 + 截断查询词 → 完整查询词、总数」。
@@ -1518,17 +1656,40 @@ impl Bot {
             out.push_str(&body);
             out.push_str("\n\n");
         }
+        self.search.event(json!({
+            "type": "imp",
+            "q": if cat.is_empty() { "热门".to_string() } else { cat.to_string() },
+            "sid": format!("tg:{chat_id}"),
+            "items": all
+                .iter()
+                .skip(page * page_size)
+                .take(page_size.min(50))
+                .map(|h| json!([h.channel.clone(), h.msg_id]))
+                .collect::<Vec<_>>(),
+        }));
         let kb = hot_keyboard(page, resp.total, page_size, cat);
         self.send_or_edit(chat_id, edit_msg, out.trim_end(), kb)
     }
 
     /// /ch 或 /daoh：按频道名/用户名搜频道。
-    fn send_channels(&mut self, chat_id: i64, query: &str) -> Result<(), String> {
+    ///
+    /// 数据来自 `/api/channels`：已加入并索引的频道 + 公开频道目录（仅元数据）。
+    /// 之前一次最多列 15 条且不能翻页——频道多了以后搜出来的结果看不到后面的，
+    /// 现在每页 8 条 + 上一页/下一页按钮（`ch|page|qkey` 回调）。
+    fn send_channels(
+        &mut self,
+        chat_id: i64,
+        edit_msg: Option<i64>,
+        query: &str,
+        page: usize,
+        uid: i64,
+    ) -> Result<(), String> {
+        const PER: usize = 8;
         let q = query.trim();
         if q.is_empty() {
             return self.reply(
                 chat_id,
-                "用法：<code>/ch 频道名或用户名</code>，例如 <code>/ch 摄影</code>",
+                "用法：<code>/ch 频道名或用户名</code>，例如 <code>/ch 摄影</code>\n也可以只发 <code>/ch</code> 看频道目录",
                 None,
             );
         }
@@ -1540,13 +1701,25 @@ impl Bot {
                 None,
             );
         }
-        let mut out = format!("📡 <b>频道搜索「{}」</b> — 共 {} 个\n\n", esc(q), chs.len());
-        for (i, c) in chs.iter().take(15).enumerate() {
-            let mut line = format!(
-                "<b>{}</b> <code>{}</code>\n",
-                i + 1,
-                esc(&clip(&c.title, 40))
-            );
+        let total = chs.len();
+        let pages = total.div_ceil(PER);
+        let page = page.min(pages.saturating_sub(1));
+        let qkey: String = q.chars().take(28).collect();
+        self.remember(uid, &format!("ch:{qkey}"), q, total);
+
+        let mut out = format!(
+            "📡 <b>频道搜索「{}」</b> — 共 {} 个{}\n\n",
+            esc(q),
+            total,
+            if pages > 1 {
+                format!(" · 第 {}/{} 页", page + 1, pages)
+            } else {
+                String::new()
+            }
+        );
+        for (i, c) in chs.iter().skip(page * PER).take(PER).enumerate() {
+            let n = page * PER + i + 1;
+            let mut line = format!("<b>{}</b> <code>{}</code>\n", n, esc(&clip(&c.title, 40)));
             let mut meta = vec![c.kind_label().to_string()];
             if c.participants > 0 {
                 meta.push(format!("{} 人", fmt_people(c.participants)));
@@ -1554,15 +1727,43 @@ impl Bot {
             if c.n_msgs > 0 {
                 meta.push(format!("{} 条", fmt_people(c.n_msgs)));
             }
+            if c.source == "directory" {
+                meta.push("目录".to_string());
+            }
             if !c.username.is_empty() {
                 meta.push(format!("@{}", esc(&c.username)));
             }
             line.push_str(&format!("<i>{}</i>\n", meta.join(" · ")));
-            line.push_str(&format!("🔗 <a href=\"{}\">打开频道</a>\n", esc(&c.link())));
+            if !c.about.is_empty() {
+                line.push_str(&format!("{}\n", esc(&clip(&c.about, 60))));
+            }
+            let link = c.link();
+            if !link.is_empty() {
+                line.push_str(&format!("🔗 <a href=\"{}\">打开频道</a>\n", esc(&link)));
+            }
             out.push_str(&line);
             out.push('\n');
         }
-        self.reply(chat_id, out.trim_end(), None)
+        // 分页键盘
+        let mut kb: Vec<Vec<Value>> = Vec::new();
+        if pages > 1 {
+            let mut nav: Vec<Value> = Vec::new();
+            if page > 0 {
+                nav.push(json!({"text": "← 上一页", "callback_data": format!("ch|{}|{}", page - 1, qkey)}));
+            }
+            if page + 1 < pages {
+                nav.push(json!({"text": "下一页 →", "callback_data": format!("ch|{}|{}", page + 1, qkey)}));
+            }
+            if !nav.is_empty() {
+                kb.push(nav);
+            }
+        }
+        let kb = if kb.is_empty() {
+            Value::Null
+        } else {
+            json!({ "inline_keyboard": kb })
+        };
+        self.send_or_edit(chat_id, edit_msg, out.trim_end(), kb)
     }
 
     fn send_or_edit(
@@ -1969,6 +2170,7 @@ mod tests {
             },
             paging: HashMap::new(),
             rate: HashMap::new(),
+            stay: HashMap::new(),
         }
     }
 

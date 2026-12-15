@@ -1,6 +1,6 @@
 [package]
 name = "tgsearch"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Telegram 频道全量元数据搜索：tantivy 中文 1/2-gram + axum"
 license = "MIT OR Apache-2.0"

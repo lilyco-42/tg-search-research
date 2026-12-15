@@ -32,7 +32,7 @@ use anyhow::{anyhow, Context as _};
 use axum::extract::{Path as AxPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::{Connection, OpenFlags, Row};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,7 @@ use tantivy::tokenizer::{LowerCaser, NgramTokenizer, TextAnalyzer, TokenizerMana
 use tantivy::{doc, Index, IndexWriter, Term};
 use tokio::sync::RwLock;
 
+mod behavior;
 mod bot;
 mod cli;
 
@@ -98,6 +99,52 @@ struct Engine {
     /// 频道 id 列表，下标即 `channel_idx`。Tantivy 里只存小整数，省空间。
     channels: Vec<ChannelMeta>,
     searcher: RwLock<tantivy::Searcher>,
+    /// 点击 / 停留行为信号（网站推荐式排序反馈）。只存聚合计数，不存个人信息。
+    behavior: Mutex<behavior::Behavior>,
+    /// 公开频道目录（`directory.json` sidecar）：从消息里的 t.me 链接解析的
+    /// 公开元数据（标题/用户名/人数/简介），不索引消息，只用于「频道目录」。
+    directory: Vec<DirChannel>,
+}
+
+/// 公开频道目录条目（只存公开元数据）。
+#[derive(Clone, Debug, serde::Deserialize)]
+struct DirChannel {
+    #[serde(default)]
+    cid: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    participants: i64,
+    #[serde(default)]
+    about: String,
+}
+
+fn load_directory(root: &Path) -> Vec<DirChannel> {
+    let path = std::env::var("TGSEARCH_DIRECTORY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| root.join("directory.json"));
+    let Ok(raw) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    match serde_json::from_slice::<Vec<DirChannel>>(&raw) {
+        Ok(mut v) => {
+            v.retain(|c| !c.cid.is_empty() && !c.title.is_empty());
+            eprintln!(
+                "tgsearch: 公开频道目录已加载（{} 个，{})",
+                v.len(),
+                path.display()
+            );
+            v
+        }
+        Err(e) => {
+            eprintln!("tgsearch: 频道目录 {} 解析失败，忽略: {e}", path.display());
+            Vec::new()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -625,6 +672,7 @@ fn search_body(
     // BM25 归一化：直接传原始值会让所有精排权重失效（见 rerank 文档）
     let max_bm25 = keys.iter().map(|(_, _, s)| *s).fold(0.0f64, f64::max);
 
+    let beh = engine.beh();
     let mut scored: Vec<(f64, u32, i64, f64)> = Vec::with_capacity(keys.len());
     for (ci, mid, bm25) in &keys {
         let Some(f) = fast.get(&(*ci, *mid)) else {
@@ -647,10 +695,12 @@ fn search_body(
         } else {
             0.0
         };
-        let s = rerank(&bm25_norm, f, q, now);
+        let b = beh.score(q, &engine.channels[*ci as usize].cid, *mid, now);
+        let s = rerank(&bm25_norm, f, q, now, b);
         scored.push((s, *ci, *mid, *bm25));
     }
 
+    drop(beh);
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
     // 尾部截断：低于最高分 15% 的丢掉，避免 ngram 的碎命中占满页面。
@@ -916,7 +966,7 @@ fn human_size(n: Option<i64>) -> String {
 /// 为什么：BM25 绝对值没有上界（实测同一索引里第一名可达 335），而这里
 /// 各项权重加起来约 5 分。直接相加会让新鲜度(0.6)/权威度(0.35)/热度(0.2)
 /// 相对 335 等于零——排序信号静默失效。归一化后各权重才真正有意义。
-fn rerank(bm25_norm: &f64, f: &FastMeta, q: &str, now: i64) -> f64 {
+fn rerank(bm25_norm: &f64, f: &FastMeta, q: &str, now: i64, behavior: f64) -> f64 {
     let mut s = *bm25_norm;
 
     // 1. 文件名/正文精确子串（权重 4.0）
@@ -976,6 +1026,11 @@ fn rerank(bm25_norm: &f64, f: &FastMeta, q: &str, now: i64) -> f64 {
         s -= 0.8;
     }
 
+    // 7. 点击 / 停留行为（权重 0.6，见 behavior.rs）
+    //    behavior ∈ 0..1；冷启动无行为恒为 0，不惩罚新内容。
+    //    这不是 LTR：仍是一个可解释的线性统计信号，公式写在 behavior.rs 顶部。
+    s += behavior.clamp(0.0, 1.0) * behavior::BEHAVIOR_WEIGHT;
+
     s.max(0.0)
 }
 
@@ -1011,6 +1066,9 @@ async fn handle_search(State(e): State<Arc<Engine>>, Query(q): Query<SearchQ>) -
     if qtext.chars().count() > 64 {
         return (StatusCode::BAD_REQUEST, "关键词过长（≤64 字）").into_response();
     }
+    // 查询热度服务端直接记（网页、机器人、CLI 都会经过这里）。
+    // 只记归一化关键词的计数，不记用户身份。
+    e.beh().record_query(&qtext, now_secs());
     let e2 = e.clone();
     let res = tokio::task::spawn_blocking(move || {
         search_body(&e2, &qtext, q.page, &q.cat, q.file, q.min_size, q.limit)
@@ -1070,34 +1128,117 @@ struct ChannelsQ {
 
 async fn handle_channels(State(e): State<Arc<Engine>>, Query(q): Query<ChannelsQ>) -> Response {
     #[derive(Serialize)]
-    struct Ch<'a> {
-        cid: &'a str,
-        title: &'a str,
-        username: &'a str,
-        kind: &'a str,
+    struct Ch {
+        cid: String,
+        title: String,
+        username: String,
+        kind: String,
         participants: i64,
         n_msgs: i64,
+        indexed: bool,
+        /// `joined` = 账号已加入（`channels` 表）；`directory` = 公开频道目录（仅公开元数据）
+        source: &'static str,
+        about: String,
     }
     let needle = q.q.trim().to_lowercase();
-    let mut v: Vec<Ch> = e
-        .channels
-        .iter()
-        .filter(|c| {
-            needle.is_empty()
-                || c.title.to_lowercase().contains(&needle)
-                || c.username.to_lowercase().contains(&needle)
-        })
-        .map(|c| Ch {
-            cid: &c.cid,
-            title: &c.title,
-            username: &c.username,
-            kind: &c.kind,
-            participants: c.participants,
-            n_msgs: c.n_msgs,
-        })
-        .collect();
-    // 按参与人数降序：搜「摄影」时人多的频道排前面更有用
-    v.sort_by_key(|a| std::cmp::Reverse(a.participants));
+    let hits = |title: &str, username: &str| -> bool {
+        needle.is_empty()
+            || title.to_lowercase().contains(&needle)
+            || username.to_lowercase().contains(&needle)
+    };
+    let indexed: std::collections::HashSet<&str> =
+        e.channels.iter().map(|c| c.cid.as_str()).collect();
+    let mut v: Vec<Ch> = Vec::new();
+    let mut have: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1) 已加入的频道：读 SQLite channels 表（含 0 消息的受限频道）。
+    //    索引侧车只含 n_msgs>0 的 200 个，会漏掉 9 个只有预览/受限的已加入频道。
+    let joined = {
+        let conn = e.db.lock().unwrap_or_else(|x| x.into_inner());
+        conn.prepare("SELECT cid, title, username, kind, participants, n_msgs FROM channels")
+            .and_then(|mut st| {
+                let rows = st.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                        r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                    ))
+                })?;
+                Ok(rows.flatten().collect::<Vec<_>>())
+            })
+            .unwrap_or_default()
+    };
+    if !joined.is_empty() {
+        for (cid, title, username, kind, participants, n_msgs) in &joined {
+            have.insert(cid.clone());
+            if hits(title, username) {
+                v.push(Ch {
+                    cid: cid.clone(),
+                    title: title.clone(),
+                    username: username.clone(),
+                    kind: kind.clone(),
+                    participants: *participants,
+                    n_msgs: *n_msgs,
+                    indexed: indexed.contains(cid.as_str()) && *n_msgs > 0,
+                    source: "joined",
+                    about: String::new(),
+                });
+            }
+        }
+    } else {
+        // DB 读不到时的兜底：退回索引侧车
+        for c in &e.channels {
+            have.insert(c.cid.clone());
+            if hits(&c.title, &c.username) {
+                v.push(Ch {
+                    cid: c.cid.clone(),
+                    title: c.title.clone(),
+                    username: c.username.clone(),
+                    kind: c.kind.clone(),
+                    participants: c.participants,
+                    n_msgs: c.n_msgs,
+                    indexed: c.n_msgs > 0,
+                    source: "joined",
+                    about: String::new(),
+                });
+            }
+        }
+    }
+    // 2) 公开频道目录（directory.json sidecar，只存公开元数据，不索引消息）
+    for d in &e.directory {
+        let cid = if !d.cid.is_empty() {
+            d.cid.clone()
+        } else if !d.username.is_empty() {
+            format!("dir:{}", d.username.to_lowercase())
+        } else {
+            continue;
+        };
+        if have.contains(&cid) {
+            continue;
+        }
+        if hits(&d.title, &d.username) {
+            v.push(Ch {
+                cid,
+                title: d.title.clone(),
+                username: d.username.clone(),
+                kind: d.kind.clone(),
+                participants: d.participants,
+                n_msgs: 0,
+                indexed: false,
+                source: "directory",
+                about: d.about.clone(),
+            });
+        }
+    }
+    // 已索引 > 有消息 > 人数多；同人数按用户名稳定排序
+    v.sort_by(|a, b| {
+        (b.indexed, b.n_msgs > 0, b.participants)
+            .cmp(&(a.indexed, a.n_msgs > 0, a.participants))
+            .then_with(|| a.username.cmp(&b.username))
+    });
     Json(v).into_response()
 }
 
@@ -1179,11 +1320,115 @@ async fn handle_hot(State(e): State<Arc<Engine>>, Query(q): Query<HotQ>) -> Resp
     }
 }
 
+// ============================================================================
+// 行为信号 / 推荐搜索 HTTP 接口
+// ============================================================================
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 网页/机器人上报的行为事件（匿名、聚合）。
+///
+/// 三种事件：
+/// - `imp`：本页结果真正渲染后上报，`items` 是 `[channel, msg_id]` 列表
+/// - `click`：点击结果卡片（`dwell_ms` = 展示到点击的时间）
+/// - `stay`：离开/切走搜索，上报停留毫秒（“存留率”口径：≥5 秒或有点击算满意）
+#[derive(Debug, Deserialize)]
+struct EventBody {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    sid: String,
+    #[serde(default)]
+    items: Vec<(String, i64)>,
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    msg_id: i64,
+    #[serde(default)]
+    pos: u32,
+    #[serde(default)]
+    dwell_ms: u64,
+    #[serde(default)]
+    ms: u64,
+    #[serde(default)]
+    clicked: bool,
+}
+
+async fn handle_event(State(e): State<Arc<Engine>>, Json(ev): Json<EventBody>) -> Response {
+    let now = now_secs();
+    let mut b = e.beh();
+    let ok = match ev.kind.as_str() {
+        "imp" => b.record_impression(&ev.q, &ev.sid, &ev.items, now),
+        "click" => b.record_click(
+            &ev.q,
+            &ev.sid,
+            &ev.channel,
+            ev.msg_id,
+            ev.pos,
+            ev.dwell_ms,
+            now,
+        ),
+        "stay" => b.record_stay(&ev.q, &ev.sid, ev.ms, ev.clicked, now),
+        "query" => {
+            b.record_query(&ev.q, now);
+            true
+        }
+        _ => false,
+    };
+    Json(serde_json::json!({ "ok": ok })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct SuggestQ {
+    #[serde(default = "default_suggest")]
+    limit: usize,
+}
+fn default_suggest() -> usize {
+    8
+}
+
+/// 热门搜索推荐：优先真实搜索行为（30 天衰减），不足时用静态种子补齐。
+async fn handle_suggest(State(e): State<Arc<Engine>>, Query(q): Query<SuggestQ>) -> Response {
+    const FALLBACK: [&str; 8] = ["游戏", "破解", "APK", "视频", "写真", "VIP", "露出", "吃瓜"];
+    let limit = q.limit.clamp(1, 20);
+    let now = now_secs();
+    let learned = e.beh().suggest(limit, now);
+    let learned_n = learned.len();
+    let mut out = learned;
+    for f in FALLBACK {
+        if out.len() >= limit {
+            break;
+        }
+        if !out.iter().any(|x| x == f) {
+            out.push(f.to_string());
+        }
+    }
+    Json(serde_json::json!({
+        "queries": out,
+        "learned": learned_n,
+        "source": if learned_n > 0 { "behavior" } else { "default" },
+    }))
+    .into_response()
+}
+
+/// 行为看板：曝光/点击/CTR/平均点击前停留、停留满意率、热门查询、点击前列文档。
+async fn handle_insights(State(e): State<Arc<Engine>>) -> Response {
+    let now = now_secs();
+    Json(e.beh().summary(now)).into_response()
+}
+
 async fn handle_health(State(e): State<Arc<Engine>>) -> Response {
     Json(serde_json::json!({
         "ok": true,
         "channels": e.channels.len(),
-        "engine": "tantivy 0.22 (ngram 1-2, bm25 + 8-signal rerank)",
+        "engine": "tantivy 0.22 (ngram 1-2, bm25 + 9-signal rerank + click/dwell behavior)",
     }))
     .into_response()
 }
@@ -1247,6 +1492,9 @@ async fn handle_llms() -> Response {
         - `GET /api/search?q=关键词&page=0&cat=game&file=1&min_size=1048576&limit=20`\n\
         - `GET /api/stats` 索引统计\n\
         - `GET /api/channels?q=关键词` 已索引频道清单（q 为空给全量）\n        - `GET /api/hot?cat=game&limit=20` 热门资源（高频词检索 + 精排）\n\
+        - `POST /api/events` 匿名行为上报（`imp` 曝光 / `click` 点击 / `stay` 停留）\n\
+        - `GET /api/suggest?limit=8` 推荐搜索词（真实查询热度 + 种子兜底）\n\
+        - `GET /api/insights` 行为看板（曝光/点击/CTR/停留满意率/热门查询）\n\
         - `GET /api/health` 健康检查\n\
         - `GET /img/{channel}/{msg}` 缩略图\n\
         - `GET /openapi.json` OpenAPI 描述\n\n\
@@ -1274,8 +1522,8 @@ async fn handle_themes() -> Response {
 async fn handle_agent() -> Response {
     Json(serde_json::json!({
         "name": "tgsearch",
-        "description": "本地 Telegram 频道资源搜索：中文 1/2-gram 全文检索 + 8 信号精排",
-        "version": "2.1.0",
+        "description": "本地 Telegram 频道资源搜索：中文 1/2-gram 全文检索 + 8 信号精排 + 点击/停留行为反馈",
+        "version": "2.2.0",
         "capabilities": {
             "search": {
                 "endpoint": "/api/search",
@@ -1291,6 +1539,10 @@ async fn handle_agent() -> Response {
             "stats": {"endpoint": "/api/stats"},
             "channels": {"endpoint": "/api/channels", "filter": "q=关键词（频道名/用户名子串）"},
             "hot": {"endpoint": "/api/hot", "params": {"cat": "分类", "page": "页码", "limit": "每页条数"}},
+            "suggest": {"endpoint": "/api/suggest", "params": {"limit": "条数，默认 8"}},
+            "insights": {"endpoint": "/api/insights"},
+            "events": {"endpoint": "/api/events", "method": "POST", "types": ["imp", "click", "stay", "query"],
+                       "note": "匿名聚合计数，不存 IP/uid/原始事件日志"},
             "image": {"endpoint": "/img/{channel}/{msg}"}
         },
         "mcp": {"transport": "stdio", "invoke": "tgsearch mcp"},
@@ -1304,7 +1556,7 @@ async fn handle_agent() -> Response {
 async fn handle_openapi() -> Response {
     Json(serde_json::json!({
         "openapi": "3.1.0",
-        "info": {"title": "tgsearch", "version": "2.1.0"},
+        "info": {"title": "tgsearch", "version": "2.2.0"},
         "paths": {
             "/api/search": {"get": {"operationId": "search", "parameters": [
                 {"name": "q", "in": "query", "required": true, "schema": {"type": "string"}},
@@ -1323,6 +1575,26 @@ async fn handle_openapi() -> Response {
                 {"name": "page", "in": "query", "schema": {"type": "integer", "default": 0}},
                 {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 20}}
             ]}},
+            "/api/suggest": {"get": {"operationId": "suggest", "parameters": [
+                {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 8, "minimum": 1, "maximum": 20}}
+            ]}},
+            "/api/insights": {"get": {"operationId": "insights"}},
+            "/api/events": {"post": {"operationId": "events", "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "required": ["type"],
+                "properties": {
+                    "type": {"type": "string", "enum": ["imp", "click", "stay", "query"]},
+                    "q": {"type": "string"},
+                    "sid": {"type": "string", "description": "匿名会话 id，仅内存防重，不落盘"},
+                    "items": {"type": "array", "items": {"type": "array"}, "description": "曝光：[channel, msg_id] 列表"},
+                    "channel": {"type": "string"},
+                    "msg_id": {"type": "integer"},
+                    "pos": {"type": "integer"},
+                    "dwell_ms": {"type": "integer", "description": "展示到点击的毫秒数"},
+                    "ms": {"type": "integer", "description": "停留毫秒"},
+                    "clicked": {"type": "boolean"}
+                }
+            }}}}}},
             "/api/health": {"get": {"operationId": "health"}}
         }
     }))
@@ -1330,6 +1602,14 @@ async fn handle_openapi() -> Response {
 }
 
 impl Engine {
+    fn beh(&self) -> std::sync::MutexGuard<'_, behavior::Behavior> {
+        self.behavior.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn behavior_path(&self) -> PathBuf {
+        std::env::var("TGSEARCH_BEHAVIOR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| self.root().join("behavior.json"))
+    }
     fn root(&self) -> PathBuf {
         // 数据目录约定：<db 所在目录>/…，web 与缓存由环境变量覆盖
         std::env::var("TGSEARCH_DATA")
@@ -1408,12 +1688,28 @@ fn open_engine(db: &Path, index_dir: &Path) -> anyhow::Result<Engine> {
     };
     let searcher = index.reader()?.searcher();
 
+    let beh_path = std::env::var("TGSEARCH_BEHAVIOR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::var("TGSEARCH_DATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join("behavior.json")
+        });
+    let behavior = behavior::Behavior::load(&beh_path);
+    let root = std::env::var("TGSEARCH_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let directory = load_directory(&root);
+
     Ok(Engine {
         index,
         fields,
         db: Mutex::new(conn),
         channels,
         searcher: RwLock::new(searcher),
+        behavior: Mutex::new(behavior),
+        directory,
     })
 }
 
@@ -1465,6 +1761,21 @@ fn main() -> anyhow::Result<()> {
                 "tgsearch: {} 频道已装载，监听 http://{host}:{port}",
                 engine.channels.len()
             );
+
+            // 行为库周期落盘（10 秒），只写脏数据，原子 rename。
+            {
+                let e2 = engine.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    let mut b = e2.beh();
+                    if b.is_dirty() {
+                        let p = e2.behavior_path();
+                        if let Err(err) = b.flush(&p) {
+                            eprintln!("tgsearch: 行为库落盘失败 {}: {err}", p.display());
+                        }
+                    }
+                });
+            }
 
             // 预热分两层，缺一层都还会撞尖刺：
             //
@@ -1571,6 +1882,9 @@ fn main() -> anyhow::Result<()> {
                     .route("/api/channels", get(handle_channels))
                     .route("/api/hot", get(handle_hot))
                     .route("/api/health", get(handle_health))
+                    .route("/api/events", post(handle_event))
+                    .route("/api/suggest", get(handle_suggest))
+                    .route("/api/insights", get(handle_insights))
                     .route("/llms.txt", get(handle_llms))
                     .route("/openapi.json", get(handle_openapi))
                     .route("/themes", get(handle_themes))
