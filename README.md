@@ -13,6 +13,14 @@
 > 逐项对照与差距清单见 [`docs/11-对标极搜.md`](docs/11-对标极搜.md)。
 >
 > - 容量与索引策略 → [`docs/07-容量模型与索引策略.md`](docs/07-容量模型与索引策略.md)
+> - 公开入口与推广 → [`docs/12-推广与变现.md`](docs/12-推广与变现.md)
+
+## 在线体验
+
+- 网页：<https://tg.lilyco42.top>（Cloudflare Tunnel → Radxa A7A 本机 `:8080`）
+- Telegram 机器人：<https://t.me/lyco_42_bot>（私聊直接发关键词，或任意群 inline）
+- 接口自描述：`/llms.txt`、`/openapi.json`、`/themes`、`/.well-known/agent.json`
+- 公开入口经 [racknerd-la](docs/12-推广与变现.md) 的反向 SSH + cloudflared 暴露，板端只监听内网；`tgsearch-tunnel.service` 随板子自启。
 > - 标签与分类体系 → [`docs/08-标签与分类体系.md`](docs/08-标签与分类体系.md)
 > - 架构与实现（含机器人） → [`docs/09-架构与实现.md`](docs/09-架构与实现.md)
 > - 抽取内核时修掉的四个缺陷 → [`docs/10-内核抽取时修掉的四个缺陷.md`](docs/10-内核抽取时修掉的四个缺陷.md)
